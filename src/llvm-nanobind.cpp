@@ -1562,13 +1562,24 @@ struct LLVMValueWrapper {
   LLVMValueRef m_ref = nullptr;
   std::shared_ptr<ValidityToken> m_context_token;
   std::shared_ptr<ValidityToken> m_module_token;
+  LLVMModuleRef m_parent_module_ref = nullptr;
+  bool m_tracked_global_variable = false;
 
   LLVMValueWrapper() = default;
   LLVMValueWrapper(LLVMValueRef ref, std::shared_ptr<ValidityToken> context_token,
                    std::shared_ptr<ValidityToken> module_token = nullptr)
-      : m_ref(ref), m_context_token(std::move(context_token)),
-        m_module_token(module_token ? std::move(module_token)
-                                    : module_token_for_value(ref)) {}
+      : m_ref(ref), m_context_token(std::move(context_token)) {
+    if (ref) {
+      if (LLVMIsAGlobalVariable(ref)) {
+        m_tracked_global_variable = true;
+        m_parent_module_ref = LLVMGetGlobalParent(ref);
+      } else {
+        m_parent_module_ref = module_for_value_if_parented(ref);
+      }
+    }
+    m_module_token = module_token ? std::move(module_token)
+                                  : module_token_for_module(m_parent_module_ref);
+  }
 
   bool operator==(const LLVMValueWrapper &other) const {
     return m_ref == other.m_ref;
@@ -1584,6 +1595,24 @@ struct LLVMValueWrapper {
       throw LLVMMemoryError("Value used after context was destroyed");
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("Value used after module was disposed");
+    if (tracked_global_variable_was_erased())
+      throw LLVMMemoryError(
+          "Global variable used after it was erased from its parent module");
+  }
+
+  bool tracked_global_variable_was_erased() const {
+    if (!m_ref || !m_tracked_global_variable || !m_parent_module_ref)
+      return false;
+    if (!m_context_token || !m_context_token->is_valid())
+      return false;
+    if (m_module_token && !m_module_token->is_valid())
+      return false;
+    for (LLVMValueRef g = LLVMGetFirstGlobal(m_parent_module_ref); g;
+         g = LLVMGetNextGlobal(g)) {
+      if (g == m_ref)
+        return false;
+    }
+    return true;
   }
 
   static const char *opcode_name(LLVMOpcode op) {
