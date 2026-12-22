@@ -133,7 +133,7 @@ dev = [
 dev = [
     { name = "auto-faulthandler", specifier = ">=1.0.0" },
     { name = "coverage", specifier = ">=7.11.3" },
-    { name = "lit", specifier = ">=18.1.8" },
+    { name = "lit", specifier = ">=18.1.8,<23" },
     { name = "nanobind", specifier = ">=2.12.0" },
     { name = "pytest" },
     { name = "scikit-build-core", specifier = ">=0.11.6" },
