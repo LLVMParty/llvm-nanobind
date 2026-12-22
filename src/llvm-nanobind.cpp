@@ -372,9 +372,28 @@ struct ValidityToken {
   // (singlethread and system).
   std::atomic<unsigned> max_sync_scope_id{1};
 
+  // Incremented whenever global values may have been freed: by passes, linking
+  // or explicit deletion. Unlike pass_epoch, this does not affect instructions.
+  std::atomic<uint64_t> global_epoch{0};
+  // Global values known to be alive, so that checking many wrappers does not
+  // walk the module every time. Never contains a freed global, but may be
+  // missing live ones.
+  std::unordered_set<LLVMValueRef> live_globals;
+
   void invalidate() { valid = false; }
   bool is_valid() const { return valid.load(); }
-  void advance_pass_epoch() { ++pass_epoch; }
+  void globals_changed() {
+    ++global_epoch;
+    live_globals.clear();
+  }
+  void global_erased(LLVMValueRef ref) {
+    ++global_epoch;
+    live_globals.erase(ref);
+  }
+  void advance_pass_epoch() {
+    ++pass_epoch;
+    globals_changed();
+  }
 };
 
 struct ModuleTokenRegistry {
@@ -896,26 +915,44 @@ advance_pass_epoch(const std::shared_ptr<ValidityToken> &module_token,
     context_token->advance_pass_epoch();
 }
 
-// Snapshot of the pass epoch at wrapper creation. IR without a known module
+// Record that a global value was explicitly deleted. Other wrappers may still
+// refer to it.
+static void
+note_global_erased(LLVMValueRef ref,
+                   const std::shared_ptr<ValidityToken> &module_token,
+                   const std::shared_ptr<ValidityToken> &context_token) {
+  if (module_token)
+    module_token->global_erased(ref);
+  if (context_token)
+    context_token->global_erased(ref);
+}
+
+// Snapshot of the pass epoch (or another counter) at wrapper creation. IR without a known module
 // (e.g. detached blocks) could be attached to any module later on, so it
 // conservatively follows the epoch of the whole context.
 struct PassEpoch {
+  using Counter = std::atomic<uint64_t> ValidityToken::*;
+
   std::shared_ptr<ValidityToken> m_source;
+  Counter m_counter = &ValidityToken::pass_epoch;
   uint64_t m_epoch = 0;
 
   PassEpoch() = default;
   PassEpoch(const std::shared_ptr<ValidityToken> &module_token,
-            const std::shared_ptr<ValidityToken> &context_token)
+            const std::shared_ptr<ValidityToken> &context_token,
+            Counter counter = &ValidityToken::pass_epoch)
       : m_source(module_token ? module_token : context_token),
-        m_epoch(m_source ? m_source->pass_epoch.load() : 0) {}
-
-  bool is_current() const {
-    return !m_source || m_source->pass_epoch.load() == m_epoch;
+        m_counter(counter) {
+    refresh();
   }
+
+  uint64_t current() const { return ((*m_source).*m_counter).load(); }
+
+  bool is_current() const { return !m_source || current() == m_epoch; }
 
   void refresh() {
     if (m_source)
-      m_epoch = m_source->pass_epoch.load();
+      m_epoch = current();
   }
 
   void check(const char *what) const {
@@ -955,8 +992,9 @@ static LLVMValueRef find_global_in_constant(LLVMValueRef constant) {
 // - Instructions and basic blocks expire as soon as passes have run.
 // - Constants referring to a global expire too: passes free the ones that have
 //   no users left, even if the global itself survives.
-// - Global values and arguments commonly outlive passes, so they are searched
-//   for (once per epoch) in their module without dereferencing the old pointer.
+// - Global values and arguments commonly outlive passes, so they are looked up
+//   (once per global epoch) in their module without dereferencing the old
+//   pointer. This also catches globals that were deleted or replaced by linking.
 // - Everything else (self-contained constants, inline asm, ...) is not tracked.
 struct PassTrackedValue {
   enum class Kind {
@@ -998,7 +1036,10 @@ struct PassTrackedValue {
         return;
       }
     }
-    if (m_kind != Kind::Untracked)
+    if (m_kind == Kind::Argument || m_kind == Kind::Global)
+      m_epoch = PassEpoch(module_token, context_token,
+                          &ValidityToken::global_epoch);
+    else if (m_kind != Kind::Untracked)
       m_epoch = PassEpoch(module_token, context_token);
   }
 
@@ -1021,37 +1062,37 @@ struct PassTrackedValue {
       return;
     case Kind::Argument:
       if (!is_live_argument(ref))
-        throw LLVMMemoryError("Function argument used after it was erased from "
-                              "its parent module by a pass");
+        throw LLVMMemoryError("Function argument used after its function was "
+                              "erased from the module");
       break;
     case Kind::Global:
       if (!is_live_global(ref))
         throw LLVMMemoryError("Global value used after it was erased from its "
-                              "parent module by a pass");
+                              "parent module");
       break;
     }
     m_epoch.refresh();
   }
 
 private:
+  // Only called for outdated epochs, so there always is an epoch source.
   bool is_live_global(LLVMValueRef ref) const {
+    auto &live = m_epoch.m_source->live_globals;
+    if (live.count(ref))
+      return true;
     for (LLVMValueRef v = LLVMGetFirstFunction(m_module_ref); v;
          v = LLVMGetNextFunction(v))
-      if (v == ref)
-        return true;
+      live.insert(v);
     for (LLVMValueRef v = LLVMGetFirstGlobal(m_module_ref); v;
          v = LLVMGetNextGlobal(v))
-      if (v == ref)
-        return true;
+      live.insert(v);
     for (LLVMValueRef v = LLVMGetFirstGlobalAlias(m_module_ref); v;
          v = LLVMGetNextGlobalAlias(v))
-      if (v == ref)
-        return true;
+      live.insert(v);
     for (LLVMValueRef v = LLVMGetFirstGlobalIFunc(m_module_ref); v;
          v = LLVMGetNextGlobalIFunc(v))
-      if (v == ref)
-        return true;
-    return false;
+      live.insert(v);
+    return live.count(ref) != 0;
   }
 
   bool is_live_argument(LLVMValueRef ref) const {
@@ -2192,26 +2233,17 @@ struct LLVMValueWrapper {
   LLVMValueRef m_ref = nullptr;
   std::shared_ptr<ValidityToken> m_context_token;
   std::shared_ptr<ValidityToken> m_module_token;
-  LLVMModuleRef m_parent_module_ref = nullptr;
-  bool m_tracked_global_variable = false;
   PassTrackedValue m_pass_tracking;
 
   LLVMValueWrapper() = default;
   LLVMValueWrapper(LLVMValueRef ref, std::shared_ptr<ValidityToken> context_token,
                    std::shared_ptr<ValidityToken> module_token = nullptr)
       : m_ref(ref), m_context_token(std::move(context_token)) {
-    if (ref) {
-      if (LLVMIsAGlobalVariable(ref)) {
-        m_tracked_global_variable = true;
-        m_parent_module_ref = LLVMGetGlobalParent(ref);
-      } else {
-        m_parent_module_ref = module_for_value_if_parented(ref);
-      }
-    }
+    LLVMModuleRef parent_module = module_for_value_if_parented(ref);
     m_module_token = module_token ? std::move(module_token)
-                                  : module_token_for_module(m_parent_module_ref);
-    m_pass_tracking = PassTrackedValue(m_ref, m_parent_module_ref,
-                                       m_module_token, m_context_token);
+                                  : module_token_for_module(parent_module);
+    m_pass_tracking =
+        PassTrackedValue(m_ref, parent_module, m_module_token, m_context_token);
   }
 
   bool operator==(const LLVMValueWrapper &other) const {
@@ -2228,25 +2260,7 @@ struct LLVMValueWrapper {
       throw LLVMMemoryError("Value used after context was destroyed");
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("Value used after module was disposed");
-    if (tracked_global_variable_was_erased())
-      throw LLVMMemoryError(
-          "Global variable used after it was erased from its parent module");
     m_pass_tracking.check(m_ref);
-  }
-
-  bool tracked_global_variable_was_erased() const {
-    if (!m_ref || !m_tracked_global_variable || !m_parent_module_ref)
-      return false;
-    if (!m_context_token || !m_context_token->is_valid())
-      return false;
-    if (m_module_token && !m_module_token->is_valid())
-      return false;
-    for (LLVMValueRef g = LLVMGetFirstGlobal(m_parent_module_ref); g;
-         g = LLVMGetNextGlobal(g)) {
-      if (g == m_ref)
-        return false;
-    }
-    return true;
   }
 
   static const char *opcode_name(LLVMOpcode op) {
@@ -2734,6 +2748,7 @@ struct LLVMValueWrapper {
     require_global_ifunc("erase_from_parent_ifunc");
     if (LLVMGetGlobalParent(m_ref)) {
       LLVMEraseGlobalIFunc(m_ref);
+      note_global_erased(m_ref, m_module_token, m_context_token);
     } else {
       // WARNING: LLVM-C has no API to delete a detached GlobalIFunc.
       // TODO: needs safe LLVM-C API equivalent. Drop resolver uses and
@@ -2885,6 +2900,9 @@ struct LLVMValueWrapper {
   std::optional<LLVMValueWrapper> next_instruction() const {
     check_valid();
     require_instruction_value("next_instruction");
+    // LLVM-C walks the parent block's instruction list without checking for one.
+    if (!LLVMGetInstructionParent(m_ref))
+      return std::nullopt;
     LLVMValueRef next = LLVMGetNextInstruction(m_ref);
     if (!next)
       return std::nullopt;
@@ -4355,6 +4373,9 @@ struct LLVMBasicBlockWrapper {
 
   std::optional<LLVMBasicBlockWrapper> next_block() const {
     check_valid();
+    // LLVM-C walks the parent function's block list without checking for one.
+    if (!LLVMGetBasicBlockParent(m_ref))
+      return std::nullopt;
     LLVMBasicBlockRef next = LLVMGetNextBasicBlock(m_ref);
     if (!next)
       return std::nullopt;
@@ -4921,6 +4942,7 @@ struct LLVMFunctionWrapper : LLVMValueWrapper {
   void erase() {
     check_valid();
     LLVMDeleteFunction(m_ref);
+    note_global_erased(m_ref, m_module_token, m_context_token);
     m_ref = nullptr;
   }
 
@@ -7693,7 +7715,13 @@ struct LLVMModuleWrapper : NoMoveCopy {
   void link_module(LLVMModuleWrapper &src) {
     check_valid();
     src.check_valid();
-    if (LLVMLinkModules2(m_ref, src.m_ref)) {
+    bool failed = LLVMLinkModules2(m_ref, src.m_ref);
+    // Linking replaces declarations, even if it fails later on.
+    if (m_token)
+      m_token->globals_changed();
+    if (m_context_token)
+      m_context_token->globals_changed();
+    if (failed) {
       throw LLVMError("Failed to link modules");
     }
     // LLVMLinkModules2 destroys the source module, so mark it as disposed
@@ -9279,6 +9307,8 @@ void global_delete(LLVMValueWrapper &global) {
   global.check_valid();
   global.require_global_variable("delete_global");
   LLVMDeleteGlobal(global.m_ref);
+  note_global_erased(global.m_ref, global.m_module_token,
+                     global.m_context_token);
   global.m_ref = nullptr;
 }
 
@@ -12030,7 +12060,7 @@ inline LLVMMetadataWrapper LLVMValueWrapper::as_metadata() const {
   // ValueAsMetadata is freed together with the value. There is no way back from
   // the metadata to the value in LLVM-C, so expire it even for globals.
   if (m_pass_tracking.m_kind != PassTrackedValue::Kind::Untracked)
-    md.m_pass_epoch = m_pass_tracking.m_epoch;
+    md.m_pass_epoch = PassEpoch(m_pass_tracking.m_epoch.m_source, nullptr);
   return md;
 }
 

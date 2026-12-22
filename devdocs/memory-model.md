@@ -337,8 +337,11 @@ Details worth knowing:
 - IR created while detached (e.g. in a `ctx.create_basic_block()` block) has no
   module token, so it follows the context epoch and expires when passes run on
   any module in the context.
-- Functions, globals and arguments are searched for once per epoch, without
-  dereferencing the old pointer. If a pass erased one and LLVM reused the address
+- Functions, globals and arguments follow a separate `global_epoch`, which also
+  advances when a global is deleted explicitly or when a module is linked in.
+  They are looked up once per epoch in a set of live globals that is shared by
+  the whole module, without dereferencing the old pointer, so ordinary access
+  does not walk the module. If one was erased and LLVM reused the address
   for another function or global, the wrapper refers to the new one. That is
   memory-safe, but may be surprising.
 

@@ -8,7 +8,8 @@ Historical failure:
 
 Current contract:
 - Operations that need a parent raise LLVMAssertionError before calling LLVM-C.
-- Looking up the previous sibling of detached IR returns None, like the next one.
+- Looking up the previous or next sibling of detached IR returns None. The next
+  sibling used to crash on macOS only.
 - Everything keeps working once the block is attached to a function.
 """
 
