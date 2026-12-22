@@ -116,7 +116,9 @@ jobs:
           CIBW_BUILD: "cp312-*"
           CIBW_SKIP: "*-musllinux_*"
           CIBW_BUILD_VERBOSITY: "1"
-          CIBW_TEST_REQUIRES: "pytest lit>=18.1.8,<23 cmake>=3.27 ninja ty"
+          # Do not use "<" here: on Windows cibuildwheel passes these through
+          # cmd.exe, which treats it as a redirection.
+          CIBW_TEST_REQUIRES: "pytest lit==18.1.8 cmake>=3.27 ninja ty"
           CIBW_DEPLOYMENT_TARGET_MACOS: "13.0"
           CIBW_TEST_COMMAND: >-
             python "{project}/tools/ci/test_wheel.py"
