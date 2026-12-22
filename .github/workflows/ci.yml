@@ -69,7 +69,7 @@ jobs:
             auditwheel-plat: manylinux_2_28_aarch64
             llvm-archive: llvm-21.1.6-linux-aarch64.zip
           - name: macos-arm64
-            os: macos-14
+            os: macos-15
             cibw-platform: macos
             cibw-archs: arm64
             llvm-archive: llvm-21.1.6-macos-arm64.zip
@@ -79,7 +79,9 @@ jobs:
             cibw-archs: x86_64
             llvm-archive: llvm-21.1.6-macos-x86_64.zip
           - name: windows-x86_64
-            os: windows-latest
+            # windows-latest has Visual Studio 2026, whose STL requires Clang 22
+            # while the image only provides Clang 20.
+            os: windows-2022
             cibw-platform: windows
             cibw-archs: AMD64
             llvm-archive: llvm-21.1.6-windows-x86_64.zip
@@ -114,7 +116,9 @@ jobs:
           CIBW_BUILD: "cp312-*"
           CIBW_SKIP: "*-musllinux_*"
           CIBW_BUILD_VERBOSITY: "1"
-          CIBW_TEST_REQUIRES: "pytest lit cmake>=3.27 ninja ty"
+          # Do not use "<" here: on Windows cibuildwheel passes these through
+          # cmd.exe, which treats it as a redirection.
+          CIBW_TEST_REQUIRES: "pytest lit==18.1.8 cmake>=3.27 ninja ty"
           CIBW_DEPLOYMENT_TARGET_MACOS: "13.0"
           CIBW_TEST_COMMAND: >-
             python "{project}/tools/ci/test_wheel.py"

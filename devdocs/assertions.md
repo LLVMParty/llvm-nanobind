@@ -43,6 +43,13 @@ Do this in `check_valid()` and call it at method entry.
 
 ### 2) Operand/Argument Shape
 
+LLVM checks operand types with `assert`, which release builds compile out. The
+shared checks in the "Type Checks" section of `src/llvm-nanobind.cpp`
+(`require_binary_operands`, `require_cast`, `require_gep_operands`,
+`require_call_operands`, ...) mirror those assertions. Use them for every new
+builder method or constant constructor: without them, mistyped operands can read
+out of bounds, corrupt the heap or hang while constant folding.
+
 Validate:
 
 - Object categories (instruction vs type vs block)

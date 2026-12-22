@@ -365,9 +365,35 @@ struct DiagnosticRegistry {
 
 struct ValidityToken {
   std::atomic<bool> valid{true};
+  // Incremented whenever LLVM passes run on the owning module (for module
+  // tokens) or on any module of the owning context (for context tokens).
+  std::atomic<uint64_t> pass_epoch{0};
+  // Only used by context tokens. 0 and 1 are LLVM's built-in scopes
+  // (singlethread and system).
+  std::atomic<unsigned> max_sync_scope_id{1};
+
+  // Incremented whenever global values may have been freed: by passes, linking
+  // or explicit deletion. Unlike pass_epoch, this does not affect instructions.
+  std::atomic<uint64_t> global_epoch{0};
+  // Global values known to be alive, so that checking many wrappers does not
+  // walk the module every time. Never contains a freed global, but may be
+  // missing live ones.
+  std::unordered_set<LLVMValueRef> live_globals;
 
   void invalidate() { valid = false; }
   bool is_valid() const { return valid.load(); }
+  void globals_changed() {
+    ++global_epoch;
+    live_globals.clear();
+  }
+  void global_erased(LLVMValueRef ref) {
+    ++global_epoch;
+    live_globals.erase(ref);
+  }
+  void advance_pass_epoch() {
+    ++pass_epoch;
+    globals_changed();
+  }
 };
 
 struct ModuleTokenRegistry {
@@ -457,6 +483,630 @@ static std::shared_ptr<ValidityToken> module_token_for_value(
 }
 
 // =============================================================================
+// Type Checks
+// =============================================================================
+// LLVM validates operand types with assertions, which release builds compile
+// out. Mistyped operands then read out of bounds, corrupt the heap or loop
+// forever (especially when constant folding kicks in), so the same rules are
+// enforced here.
+
+static std::string type_string(LLVMTypeRef ty) {
+  char *str = LLVMPrintTypeToString(ty);
+  std::string result(str ? str : "<unknown>");
+  LLVMDisposeMessage(str);
+  return result;
+}
+
+[[noreturn]] static void throw_operand_error(const std::string &api_name,
+                                             const std::string &requirement,
+                                             std::vector<LLVMTypeRef> got) {
+  std::string msg = api_name + " requires " + requirement + " (got ";
+  for (size_t i = 0; i < got.size(); ++i)
+    msg += (i ? ", " : "") + type_string(got[i]);
+  throw LLVMAssertionError(msg + ")");
+}
+
+// A scalar type, or the element type and size of a vector type.
+struct TypeShape {
+  LLVMTypeRef element;
+  LLVMTypeKind kind; // Kind of the element
+  bool is_vector = false;
+  bool is_scalable = false;
+  unsigned count = 1;
+
+  explicit TypeShape(LLVMTypeRef ty)
+      : element(ty), kind(LLVMGetTypeKind(ty)) {
+    if (kind == LLVMVectorTypeKind || kind == LLVMScalableVectorTypeKind) {
+      is_vector = true;
+      is_scalable = kind == LLVMScalableVectorTypeKind;
+      count = LLVMGetVectorSize(ty);
+      element = LLVMGetElementType(ty);
+      kind = LLVMGetTypeKind(element);
+    }
+  }
+
+  bool is_int() const { return kind == LLVMIntegerTypeKind; }
+  bool is_ptr() const { return kind == LLVMPointerTypeKind; }
+  bool is_fp() const { return fp_bits() != 0; }
+  bool same_shape(const TypeShape &other) const {
+    return is_vector == other.is_vector && is_scalable == other.is_scalable &&
+           count == other.count;
+  }
+
+  unsigned fp_bits() const {
+    switch (kind) {
+    case LLVMHalfTypeKind:
+    case LLVMBFloatTypeKind:
+      return 16;
+    case LLVMFloatTypeKind:
+      return 32;
+    case LLVMDoubleTypeKind:
+      return 64;
+    case LLVMX86_FP80TypeKind:
+      return 80;
+    case LLVMFP128TypeKind:
+    case LLVMPPC_FP128TypeKind:
+      return 128;
+    default:
+      return 0;
+    }
+  }
+
+  // Bits per element, 0 for anything but integers and floats.
+  unsigned bits() const {
+    return is_int() ? LLVMGetIntTypeWidth(element) : fp_bits();
+  }
+};
+
+static void require_binary_operands(const char *api_name, LLVMOpcode opcode,
+                                    LLVMValueRef lhs, LLVMValueRef rhs) {
+  LLVMTypeRef lhs_ty = LLVMTypeOf(lhs), rhs_ty = LLVMTypeOf(rhs);
+  TypeShape shape(lhs_ty);
+  switch (opcode) {
+  case LLVMAdd:
+  case LLVMSub:
+  case LLVMMul:
+  case LLVMUDiv:
+  case LLVMSDiv:
+  case LLVMURem:
+  case LLVMSRem:
+  case LLVMShl:
+  case LLVMLShr:
+  case LLVMAShr:
+  case LLVMAnd:
+  case LLVMOr:
+  case LLVMXor:
+    if (lhs_ty != rhs_ty || !shape.is_int())
+      throw_operand_error(
+          api_name, "two integer or integer vector operands of the same type",
+          {lhs_ty, rhs_ty});
+    return;
+  case LLVMFAdd:
+  case LLVMFSub:
+  case LLVMFMul:
+  case LLVMFDiv:
+  case LLVMFRem:
+    if (lhs_ty != rhs_ty || !shape.is_fp())
+      throw_operand_error(api_name,
+                          "two floating-point or floating-point vector "
+                          "operands of the same type",
+                          {lhs_ty, rhs_ty});
+    return;
+  default:
+    throw LLVMAssertionError(std::string(api_name) +
+                             " requires a binary operator opcode");
+  }
+}
+
+// Mirrors CastInst::castIsValid. LLVM builders return the value unchanged if
+// the types are identical, except for uitofp.
+static bool is_valid_cast(LLVMOpcode opcode, LLVMTypeRef from, LLVMTypeRef to) {
+  switch (opcode) {
+  case LLVMTrunc:
+  case LLVMZExt:
+  case LLVMSExt:
+  case LLVMFPToUI:
+  case LLVMFPToSI:
+  case LLVMUIToFP:
+  case LLVMSIToFP:
+  case LLVMFPTrunc:
+  case LLVMFPExt:
+  case LLVMPtrToInt:
+  case LLVMIntToPtr:
+  case LLVMBitCast:
+  case LLVMAddrSpaceCast:
+    break;
+  default:
+    return false;
+  }
+  if (from == to)
+    return opcode != LLVMUIToFP;
+  TypeShape src(from), dst(to);
+  if (opcode == LLVMBitCast) {
+    if (src.is_ptr() || dst.is_ptr())
+      return src.is_ptr() && dst.is_ptr() && src.count == dst.count &&
+             src.is_scalable == dst.is_scalable &&
+             LLVMGetPointerAddressSpace(src.element) ==
+                 LLVMGetPointerAddressSpace(dst.element);
+    return src.bits() && dst.bits() && src.is_scalable == dst.is_scalable &&
+           uint64_t(src.bits()) * src.count == uint64_t(dst.bits()) * dst.count;
+  }
+  if (!src.same_shape(dst))
+    return false;
+  switch (opcode) {
+  case LLVMTrunc:
+    return src.is_int() && dst.is_int() && src.bits() > dst.bits();
+  case LLVMZExt:
+  case LLVMSExt:
+    return src.is_int() && dst.is_int() && src.bits() < dst.bits();
+  case LLVMFPTrunc:
+    return src.is_fp() && dst.is_fp() && src.bits() > dst.bits();
+  case LLVMFPExt:
+    return src.is_fp() && dst.is_fp() && src.bits() < dst.bits();
+  case LLVMFPToUI:
+  case LLVMFPToSI:
+    return src.is_fp() && dst.is_int();
+  case LLVMUIToFP:
+  case LLVMSIToFP:
+    return src.is_int() && dst.is_fp();
+  case LLVMPtrToInt:
+    return src.is_ptr() && dst.is_int();
+  case LLVMIntToPtr:
+    return src.is_int() && dst.is_ptr();
+  case LLVMAddrSpaceCast:
+    return src.is_ptr() && dst.is_ptr();
+  default:
+    return false;
+  }
+}
+
+// Require that at least one of the casts is possible.
+static void require_cast(const char *api_name,
+                         std::initializer_list<LLVMOpcode> opcodes,
+                         LLVMValueRef value, LLVMTypeRef to) {
+  LLVMTypeRef from = LLVMTypeOf(value);
+  for (LLVMOpcode opcode : opcodes)
+    if (is_valid_cast(opcode, from, to))
+      return;
+  throw_operand_error(api_name, "compatible source and destination types",
+                      {from, to});
+}
+
+static void require_sized_type(const char *api_name, LLVMTypeRef ty) {
+  if (!LLVMTypeIsSized(ty))
+    throw_operand_error(api_name, "a type with a known size", {ty});
+}
+
+static void require_pointer_operand(const char *api_name, LLVMValueRef ptr) {
+  if (LLVMGetTypeKind(LLVMTypeOf(ptr)) != LLVMPointerTypeKind)
+    throw_operand_error(api_name, "a pointer operand", {LLVMTypeOf(ptr)});
+}
+
+// Value of a struct field index: an i32 constant or a constant splat of i32.
+static std::optional<unsigned long long> struct_index_value(LLVMValueRef index) {
+  TypeShape shape(LLVMTypeOf(index));
+  if (!LLVMIsConstant(index) || !shape.is_int() || shape.bits() != 32)
+    return std::nullopt;
+  if (!shape.is_vector) {
+    if (!LLVMIsAConstantInt(index))
+      return std::nullopt;
+    return LLVMConstIntGetZExtValue(index);
+  }
+  if (shape.is_scalable)
+    return LLVMIsNull(index) ? std::optional<unsigned long long>(0)
+                             : std::nullopt;
+  LLVMValueRef first = LLVMGetAggregateElement(index, 0);
+  if (!first || !LLVMIsAConstantInt(first))
+    return std::nullopt;
+  for (unsigned i = 1; i < shape.count; ++i)
+    if (LLVMGetAggregateElement(index, i) != first)
+      return std::nullopt;
+  return LLVMConstIntGetZExtValue(first);
+}
+
+static void require_gep_operands(const char *api_name, LLVMTypeRef source_ty,
+                                 LLVMValueRef ptr,
+                                 const std::vector<LLVMValueRef> &indices) {
+  require_sized_type(api_name, source_ty);
+  TypeShape result(LLVMTypeOf(ptr));
+  if (!result.is_ptr())
+    throw_operand_error(api_name, "a pointer or pointer vector operand",
+                        {LLVMTypeOf(ptr)});
+  LLVMTypeRef current = source_ty;
+  for (size_t i = 0; i < indices.size(); ++i) {
+    LLVMTypeRef index_ty = LLVMTypeOf(indices[i]);
+    TypeShape index(index_ty);
+    if (!index.is_int())
+      throw_operand_error(api_name, "integer or integer vector indices",
+                          {index_ty});
+    if (index.is_vector) {
+      if (result.is_vector && !result.same_shape(index))
+        throw_operand_error(api_name, "vector operands of the same length",
+                            {LLVMTypeOf(ptr), index_ty});
+      result.is_vector = true;
+      result.is_scalable = index.is_scalable;
+      result.count = index.count;
+    }
+    if (i == 0)
+      continue; // Steps over the pointer, not into the type
+    switch (LLVMGetTypeKind(current)) {
+    case LLVMStructTypeKind: {
+      auto field = struct_index_value(indices[i]);
+      if (!field || *field >= LLVMCountStructElementTypes(current))
+        throw_operand_error(
+            api_name, "constant i32 struct indices that are in range",
+            {current});
+      current = LLVMStructGetTypeAtIndex(current, static_cast<unsigned>(*field));
+      break;
+    }
+    case LLVMArrayTypeKind:
+    case LLVMVectorTypeKind:
+    case LLVMScalableVectorTypeKind:
+      current = LLVMGetElementType(current);
+      break;
+    default:
+      throw_operand_error(api_name, "indices that only step into aggregates",
+                          {current});
+    }
+  }
+}
+
+// Type of an aggregate's member, or a thrown error if there is none.
+static LLVMTypeRef require_aggregate_member(const char *api_name,
+                                            LLVMTypeRef aggregate,
+                                            unsigned index) {
+  LLVMTypeKind kind = LLVMGetTypeKind(aggregate);
+  if (kind == LLVMStructTypeKind &&
+      index < LLVMCountStructElementTypes(aggregate))
+    return LLVMStructGetTypeAtIndex(aggregate, index);
+  if (kind == LLVMArrayTypeKind && index < LLVMGetArrayLength2(aggregate))
+    return LLVMGetElementType(aggregate);
+  throw_operand_error(api_name,
+                      "a struct or array operand with a member at index " +
+                          std::to_string(index),
+                      {aggregate});
+}
+
+static void require_shuffle_operands(const char *api_name, LLVMValueRef v1,
+                                     LLVMValueRef v2, LLVMValueRef mask) {
+  LLVMTypeRef vec_ty = LLVMTypeOf(v1), mask_ty = LLVMTypeOf(mask);
+  TypeShape vec(vec_ty), mask_shape(mask_ty);
+  if (!vec.is_vector || vec_ty != LLVMTypeOf(v2))
+    throw_operand_error(api_name, "two vector operands of the same type",
+                        {vec_ty, LLVMTypeOf(v2)});
+  // Masks are i32 in IR, but LLVM only looks at the values of the mask, so it
+  // accepts any integer type and fixed-length masks for scalable vectors.
+  if (!mask_shape.is_vector || !mask_shape.is_int() || !LLVMIsConstant(mask))
+    throw_operand_error(api_name, "a constant integer vector mask", {mask_ty});
+  if (LLVMIsNull(mask) || LLVMIsUndef(mask))
+    return;
+  if (vec.is_scalable || mask_shape.is_scalable)
+    throw LLVMAssertionError(
+        std::string(api_name) +
+        " requires a zero or undef mask for scalable vectors");
+  for (unsigned i = 0; i < mask_shape.count; ++i) {
+    LLVMValueRef element = LLVMGetAggregateElement(mask, i);
+    if (element && LLVMIsUndef(element))
+      continue;
+    if (!element || !LLVMIsAConstantInt(element) ||
+        LLVMConstIntGetZExtValue(element) >= 2ull * vec.count)
+      throw LLVMAssertionError(
+          std::string(api_name) +
+          " requires mask elements that are undef or select an element of the "
+          "two vectors (invalid element at index " +
+          std::to_string(i) + ")");
+  }
+}
+
+static void require_call_operands(const char *api_name, LLVMTypeRef func_ty,
+                                  LLVMValueRef callee,
+                                  const std::vector<LLVMValueRef> &args,
+                                  const std::string &name) {
+  if (LLVMGetTypeKind(func_ty) != LLVMFunctionTypeKind)
+    throw LLVMAssertionError("Attempting to pass non-function type to " +
+                             std::string(api_name));
+  require_pointer_operand(api_name, callee);
+  std::vector<LLVMTypeRef> params(LLVMCountParamTypes(func_ty));
+  LLVMGetParamTypes(func_ty, params.data());
+  if (LLVMIsFunctionVarArg(func_ty) ? args.size() < params.size()
+                                    : args.size() != params.size())
+    throw LLVMAssertionError(std::string(api_name) + " got " +
+                             std::to_string(args.size()) +
+                             " arguments for function type " +
+                             type_string(func_ty));
+  for (size_t i = 0; i < params.size(); ++i)
+    if (LLVMTypeOf(args[i]) != params[i])
+      throw_operand_error(api_name,
+                          "argument " + std::to_string(i) + " to have type " +
+                              type_string(params[i]),
+                          {LLVMTypeOf(args[i])});
+  if (LLVMGetTypeKind(LLVMGetReturnType(func_ty)) == LLVMVoidTypeKind &&
+      !name.empty())
+    throw LLVMAssertionError("Cannot name call to function returning void");
+}
+
+static void require_constant_members(const char *api_name,
+                                     const std::vector<LLVMValueRef> &values) {
+  for (LLVMValueRef value : values)
+    if (!LLVMIsConstant(value))
+      throw_operand_error(api_name, "constant values", {LLVMTypeOf(value)});
+}
+
+// Types that can be stored in an array or struct.
+static bool is_valid_member_type(LLVMTypeRef ty) {
+  switch (LLVMGetTypeKind(ty)) {
+  case LLVMVoidTypeKind:
+  case LLVMLabelTypeKind:
+  case LLVMMetadataTypeKind:
+  case LLVMFunctionTypeKind:
+  case LLVMTokenTypeKind:
+  case LLVMX86_AMXTypeKind:
+    return false;
+  default:
+    return true;
+  }
+}
+
+static void require_array_const_members(LLVMTypeRef element_ty,
+                                        const std::vector<LLVMValueRef> &values) {
+  if (!is_valid_member_type(element_ty))
+    throw_operand_error("array_const", "a valid array element type",
+                        {element_ty});
+  require_constant_members("array_const", values);
+  for (LLVMValueRef value : values)
+    if (LLVMTypeOf(value) != element_ty)
+      throw_operand_error("array_const",
+                          "values of type " + type_string(element_ty),
+                          {LLVMTypeOf(value)});
+}
+
+static void require_data_array(LLVMTypeRef element_ty, size_t size) {
+  TypeShape shape(element_ty);
+  unsigned bits = shape.bits();
+  bool supported = !shape.is_vector &&
+                   (bits == 16 || bits == 32 || bits == 64 ||
+                    (bits == 8 && shape.is_int()));
+  if (!supported)
+    throw_operand_error("array_const",
+                        "an i8, i16, i32, i64, half, bfloat, float or double "
+                        "element type for raw bytes",
+                        {element_ty});
+  if (size % (bits / 8) != 0)
+    throw LLVMAssertionError("array_const got " + std::to_string(size) +
+                             " bytes, which is not a multiple of the size of " +
+                             type_string(element_ty));
+}
+
+// Printing or writing an unknown sync scope ID reads out of bounds. IDs are
+// handed out sequentially per context, so every ID up to the highest one that
+// was ever returned to Python is valid.
+static void note_sync_scope_id(const std::shared_ptr<ValidityToken> &context,
+                               unsigned id) {
+  if (context && id > context->max_sync_scope_id)
+    context->max_sync_scope_id = id;
+}
+
+static void
+require_sync_scope_id(const char *api_name,
+                      const std::shared_ptr<ValidityToken> &context,
+                      unsigned id) {
+  if (context && id > context->max_sync_scope_id)
+    throw LLVMAssertionError(std::string(api_name) + ": unknown sync scope ID " +
+                             std::to_string(id) +
+                             " (use Context.get_sync_scope_id())");
+}
+
+// =============================================================================
+// Pass Epochs (detecting IR erased by optimization/codegen passes)
+// =============================================================================
+// Passes free IR objects without telling the bindings, and LLVM may reuse a
+// freed address for a new object, so a raw pointer alone can never prove that a
+// wrapper is still good. Instead, wrappers remember the epoch in which they were
+// created and are rejected (or re-verified) once passes have run since.
+
+// Record that passes ran. Call this even if the pipeline reported an error,
+// because the IR may already have been modified.
+static void
+advance_pass_epoch(const std::shared_ptr<ValidityToken> &module_token,
+                   const std::shared_ptr<ValidityToken> &context_token) {
+  if (module_token)
+    module_token->advance_pass_epoch();
+  if (context_token)
+    context_token->advance_pass_epoch();
+}
+
+// Record that a global value was explicitly deleted. Other wrappers may still
+// refer to it.
+static void
+note_global_erased(LLVMValueRef ref,
+                   const std::shared_ptr<ValidityToken> &module_token,
+                   const std::shared_ptr<ValidityToken> &context_token) {
+  if (module_token)
+    module_token->global_erased(ref);
+  if (context_token)
+    context_token->global_erased(ref);
+}
+
+// Snapshot of the pass epoch (or another counter) at wrapper creation. IR without a known module
+// (e.g. detached blocks) could be attached to any module later on, so it
+// conservatively follows the epoch of the whole context.
+struct PassEpoch {
+  using Counter = std::atomic<uint64_t> ValidityToken::*;
+
+  std::shared_ptr<ValidityToken> m_source;
+  Counter m_counter = &ValidityToken::pass_epoch;
+  uint64_t m_epoch = 0;
+
+  PassEpoch() = default;
+  PassEpoch(const std::shared_ptr<ValidityToken> &module_token,
+            const std::shared_ptr<ValidityToken> &context_token,
+            Counter counter = &ValidityToken::pass_epoch)
+      : m_source(module_token ? module_token : context_token),
+        m_counter(counter) {
+    refresh();
+  }
+
+  uint64_t current() const { return ((*m_source).*m_counter).load(); }
+
+  bool is_current() const { return !m_source || current() == m_epoch; }
+
+  void refresh() {
+    if (m_source)
+      m_epoch = current();
+  }
+
+  void check(const char *what) const {
+    if (!is_current())
+      throw LLVMMemoryError(
+          std::string(what) +
+          " used after passes ran on its module (optimize, run_passes or "
+          "emit_*), which may have erased it. Look it up or create it again");
+  }
+};
+
+// Find a global that a constant refers to, directly or through nested constant
+// expressions and aggregates. Returns nullptr for self-contained constants.
+static LLVMValueRef find_global_in_constant(LLVMValueRef constant) {
+  std::vector<LLVMValueRef> worklist{constant};
+  std::unordered_set<LLVMValueRef> visited{constant};
+  while (!worklist.empty()) {
+    LLVMValueRef value = worklist.back();
+    worklist.pop_back();
+    if (LLVMIsAGlobalValue(value))
+      return value;
+    if (LLVMIsABlockAddress(value))
+      return LLVMGetBlockAddressFunction(value);
+    if (!LLVMIsConstant(value))
+      continue;
+    int count = LLVMGetNumOperands(value);
+    for (int i = 0; i < count; ++i) {
+      LLVMValueRef operand = LLVMGetOperand(value, i);
+      if (operand && visited.insert(operand).second)
+        worklist.push_back(operand);
+    }
+  }
+  return nullptr;
+}
+
+// Validity of a value with respect to passes:
+// - Instructions and basic blocks expire as soon as passes have run.
+// - Constants referring to a global expire too: passes free the ones that have
+//   no users left, even if the global itself survives.
+// - Global values and arguments commonly outlive passes, so they are looked up
+//   (once per global epoch) in their module without dereferencing the old
+//   pointer. This also catches globals that were deleted or replaced by linking.
+// - Everything else (self-contained constants, inline asm, ...) is not tracked.
+struct PassTrackedValue {
+  enum class Kind {
+    Untracked,
+    Instruction,
+    BasicBlock,
+    GlobalConstant, // Constant referring to a global
+    Argument,
+    Global
+  };
+
+  Kind m_kind = Kind::Untracked;
+  mutable PassEpoch m_epoch;
+  LLVMModuleRef m_module_ref = nullptr;
+  LLVMValueRef m_parent_function = nullptr; // Only set for arguments
+
+  PassTrackedValue() = default;
+  PassTrackedValue(LLVMValueRef ref, LLVMModuleRef module_ref,
+                   const std::shared_ptr<ValidityToken> &module_token,
+                   const std::shared_ptr<ValidityToken> &context_token)
+      : m_module_ref(module_ref) {
+    if (!ref)
+      return;
+    if (LLVMIsAInstruction(ref)) {
+      m_kind = Kind::Instruction;
+    } else if (LLVMValueIsBasicBlock(ref)) {
+      m_kind = Kind::BasicBlock;
+    } else if (module_ref && LLVMIsAArgument(ref)) {
+      m_kind = Kind::Argument;
+      m_parent_function = LLVMGetParamParent(ref);
+    } else if (LLVMIsAGlobalValue(ref)) {
+      if (module_ref)
+        m_kind = Kind::Global;
+    } else if (LLVMIsConstant(ref)) {
+      if (LLVMValueRef global = find_global_in_constant(ref)) {
+        m_kind = Kind::GlobalConstant;
+        m_epoch = PassEpoch(module_token_for_module(LLVMGetGlobalParent(global)),
+                            context_token);
+        return;
+      }
+    }
+    if (m_kind == Kind::Argument || m_kind == Kind::Global)
+      m_epoch = PassEpoch(module_token, context_token,
+                          &ValidityToken::global_epoch);
+    else if (m_kind != Kind::Untracked)
+      m_epoch = PassEpoch(module_token, context_token);
+  }
+
+  // Must be called after checking the module/context tokens and before
+  // dereferencing ref.
+  void check(LLVMValueRef ref) const {
+    if (m_kind == Kind::Untracked || m_epoch.is_current())
+      return;
+    switch (m_kind) {
+    case Kind::Untracked:
+      return;
+    case Kind::Instruction:
+      m_epoch.check("Instruction");
+      return;
+    case Kind::BasicBlock:
+      m_epoch.check("BasicBlock");
+      return;
+    case Kind::GlobalConstant:
+      m_epoch.check("Constant referring to a global");
+      return;
+    case Kind::Argument:
+      if (!is_live_argument(ref))
+        throw LLVMMemoryError("Function argument used after its function was "
+                              "erased from the module");
+      break;
+    case Kind::Global:
+      if (!is_live_global(ref))
+        throw LLVMMemoryError("Global value used after it was erased from its "
+                              "parent module");
+      break;
+    }
+    m_epoch.refresh();
+  }
+
+private:
+  // Only called for outdated epochs, so there always is an epoch source.
+  bool is_live_global(LLVMValueRef ref) const {
+    auto &live = m_epoch.m_source->live_globals;
+    if (live.count(ref))
+      return true;
+    for (LLVMValueRef v = LLVMGetFirstFunction(m_module_ref); v;
+         v = LLVMGetNextFunction(v))
+      live.insert(v);
+    for (LLVMValueRef v = LLVMGetFirstGlobal(m_module_ref); v;
+         v = LLVMGetNextGlobal(v))
+      live.insert(v);
+    for (LLVMValueRef v = LLVMGetFirstGlobalAlias(m_module_ref); v;
+         v = LLVMGetNextGlobalAlias(v))
+      live.insert(v);
+    for (LLVMValueRef v = LLVMGetFirstGlobalIFunc(m_module_ref); v;
+         v = LLVMGetNextGlobalIFunc(v))
+      live.insert(v);
+    return live.count(ref) != 0;
+  }
+
+  bool is_live_argument(LLVMValueRef ref) const {
+    if (!is_live_global(m_parent_function))
+      return false;
+    unsigned count = LLVMCountParams(m_parent_function);
+    for (unsigned i = 0; i < count; ++i)
+      if (LLVMGetParam(m_parent_function, i) == ref)
+        return true;
+    return false;
+  }
+};
+
+// =============================================================================
 // Base class to prevent copy
 // =============================================================================
 
@@ -503,13 +1153,25 @@ struct LLVMOperandBundleWrapper {
   LLVMOperandBundleRef m_ref = nullptr;
   std::shared_ptr<ValidityToken> m_context_token;
   std::vector<std::shared_ptr<ValidityToken>> m_module_tokens;
+  // Bundles hold raw pointers to their arguments. Follows the context because
+  // arguments can come from more than one module.
+  PassEpoch m_pass_epoch;
 
   LLVMOperandBundleWrapper() = default;
   LLVMOperandBundleWrapper(
       LLVMOperandBundleRef ref, std::shared_ptr<ValidityToken> context_token,
       std::vector<std::shared_ptr<ValidityToken>> module_tokens = {})
       : m_ref(ref), m_context_token(std::move(context_token)),
-        m_module_tokens(std::move(module_tokens)) {}
+        m_module_tokens(std::move(module_tokens)) {
+    unsigned count = ref ? LLVMGetNumOperandBundleArgs(ref) : 0;
+    for (unsigned i = 0; i < count; ++i) {
+      LLVMValueRef arg = LLVMGetOperandBundleArgAtIndex(ref, i);
+      if (!LLVMIsConstant(arg) || find_global_in_constant(arg)) {
+        m_pass_epoch = PassEpoch(nullptr, m_context_token);
+        break;
+      }
+    }
+  }
 
   ~LLVMOperandBundleWrapper() {
     if (m_ref) {
@@ -524,7 +1186,8 @@ struct LLVMOperandBundleWrapper {
   operator=(const LLVMOperandBundleWrapper &) = delete;
   LLVMOperandBundleWrapper(LLVMOperandBundleWrapper &&other) noexcept
       : m_ref(other.m_ref), m_context_token(std::move(other.m_context_token)),
-        m_module_tokens(std::move(other.m_module_tokens)) {
+        m_module_tokens(std::move(other.m_module_tokens)),
+        m_pass_epoch(std::move(other.m_pass_epoch)) {
     other.m_ref = nullptr;
   }
   LLVMOperandBundleWrapper &
@@ -535,6 +1198,7 @@ struct LLVMOperandBundleWrapper {
       m_ref = other.m_ref;
       m_context_token = std::move(other.m_context_token);
       m_module_tokens = std::move(other.m_module_tokens);
+      m_pass_epoch = std::move(other.m_pass_epoch);
       other.m_ref = nullptr;
     }
     return *this;
@@ -549,6 +1213,7 @@ struct LLVMOperandBundleWrapper {
       if (token && !token->is_valid())
         throw LLVMMemoryError("OperandBundle used after module was disposed");
     }
+    m_pass_epoch.check("OperandBundle");
   }
 
   std::string get_tag() const {
@@ -1476,6 +2141,7 @@ struct LLVMUseWrapper {
   LLVMUseRef m_ref = nullptr;
   std::shared_ptr<ValidityToken> m_context_token;
   std::shared_ptr<ValidityToken> m_module_token;
+  PassEpoch m_pass_epoch;
 
   LLVMUseWrapper() = default;
   LLVMUseWrapper(LLVMUseRef ref, std::shared_ptr<ValidityToken> context_token,
@@ -1483,7 +2149,8 @@ struct LLVMUseWrapper {
       : m_ref(ref), m_context_token(std::move(context_token)),
         m_module_token(module_token ? std::move(module_token)
                                     : module_token_for_value(
-                                          ref ? LLVMGetUser(ref) : nullptr)) {}
+                                          ref ? LLVMGetUser(ref) : nullptr)),
+        m_pass_epoch(m_module_token, m_context_token) {}
 
   void check_valid() const {
     if (!m_ref)
@@ -1492,6 +2159,7 @@ struct LLVMUseWrapper {
       throw LLVMMemoryError("Use used after context was destroyed");
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("Use used after module was disposed");
+    m_pass_epoch.check("Use");
   }
 
   // get_user, get_used_value, and get_operand_index are implemented after
@@ -1513,13 +2181,15 @@ struct LLVMDbgRecordWrapper {
   LLVMDbgRecordRef m_ref = nullptr;
   std::shared_ptr<ValidityToken> m_context_token;
   std::shared_ptr<ValidityToken> m_module_token;
+  PassEpoch m_pass_epoch;
 
   LLVMDbgRecordWrapper() = default;
   LLVMDbgRecordWrapper(
       LLVMDbgRecordRef ref, std::shared_ptr<ValidityToken> context_token,
       std::shared_ptr<ValidityToken> module_token = nullptr)
       : m_ref(ref), m_context_token(std::move(context_token)),
-        m_module_token(std::move(module_token)) {}
+        m_module_token(std::move(module_token)),
+        m_pass_epoch(m_module_token, m_context_token) {}
 
   bool operator==(const LLVMDbgRecordWrapper &other) const {
     return m_ref == other.m_ref;
@@ -1535,6 +2205,7 @@ struct LLVMDbgRecordWrapper {
       throw LLVMMemoryError("DbgRecord used after context was destroyed");
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("DbgRecord used after module was disposed");
+    m_pass_epoch.check("DbgRecord");
   }
 
   std::optional<LLVMDbgRecordWrapper> next() const {
@@ -1562,13 +2233,18 @@ struct LLVMValueWrapper {
   LLVMValueRef m_ref = nullptr;
   std::shared_ptr<ValidityToken> m_context_token;
   std::shared_ptr<ValidityToken> m_module_token;
+  PassTrackedValue m_pass_tracking;
 
   LLVMValueWrapper() = default;
   LLVMValueWrapper(LLVMValueRef ref, std::shared_ptr<ValidityToken> context_token,
                    std::shared_ptr<ValidityToken> module_token = nullptr)
-      : m_ref(ref), m_context_token(std::move(context_token)),
-        m_module_token(module_token ? std::move(module_token)
-                                    : module_token_for_value(ref)) {}
+      : m_ref(ref), m_context_token(std::move(context_token)) {
+    LLVMModuleRef parent_module = module_for_value_if_parented(ref);
+    m_module_token = module_token ? std::move(module_token)
+                                  : module_token_for_module(parent_module);
+    m_pass_tracking =
+        PassTrackedValue(m_ref, parent_module, m_module_token, m_context_token);
+  }
 
   bool operator==(const LLVMValueWrapper &other) const {
     return m_ref == other.m_ref;
@@ -1584,6 +2260,7 @@ struct LLVMValueWrapper {
       throw LLVMMemoryError("Value used after context was destroyed");
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("Value used after module was disposed");
+    m_pass_tracking.check(m_ref);
   }
 
   static const char *opcode_name(LLVMOpcode op) {
@@ -2071,6 +2748,7 @@ struct LLVMValueWrapper {
     require_global_ifunc("erase_from_parent_ifunc");
     if (LLVMGetGlobalParent(m_ref)) {
       LLVMEraseGlobalIFunc(m_ref);
+      note_global_erased(m_ref, m_module_token, m_context_token);
     } else {
       // WARNING: LLVM-C has no API to delete a detached GlobalIFunc.
       // TODO: needs safe LLVM-C API equivalent. Drop resolver uses and
@@ -2222,6 +2900,9 @@ struct LLVMValueWrapper {
   std::optional<LLVMValueWrapper> next_instruction() const {
     check_valid();
     require_instruction_value("next_instruction");
+    // LLVM-C walks the parent block's instruction list without checking for one.
+    if (!LLVMGetInstructionParent(m_ref))
+      return std::nullopt;
     LLVMValueRef next = LLVMGetNextInstruction(m_ref);
     if (!next)
       return std::nullopt;
@@ -2231,6 +2912,9 @@ struct LLVMValueWrapper {
   std::optional<LLVMValueWrapper> prev_instruction() const {
     check_valid();
     require_instruction_value("prev_instruction");
+    // LLVM-C walks the parent block's instruction list without checking for one.
+    if (!LLVMGetInstructionParent(m_ref))
+      return std::nullopt;
     LLVMValueRef prev = LLVMGetPreviousInstruction(m_ref);
     if (!prev)
       return std::nullopt;
@@ -2312,6 +2996,9 @@ struct LLVMValueWrapper {
     val.check_valid();
     if (index >= static_cast<unsigned>(LLVMGetNumOperands(m_ref)))
       throw LLVMAssertionError("Invalid operand index");
+    if (LLVMIsConstant(m_ref) && !LLVMIsAGlobalValue(m_ref))
+      throw LLVMAssertionError("set_operand cannot modify a constant, because "
+                               "constants are shared and immutable");
     LLVMSetOperand(m_ref, index, val.m_ref);
   }
 
@@ -2894,7 +3581,9 @@ struct LLVMValueWrapper {
     require_instruction_opcodes<LLVMLoad, LLVMStore, LLVMFence, LLVMAtomicRMW,
                                 LLVMAtomicCmpXchg>(
         "atomic_sync_scope_id", "an atomic-capable memory instruction");
-    return LLVMGetAtomicSyncScopeID(m_ref);
+    unsigned id = LLVMGetAtomicSyncScopeID(m_ref);
+    note_sync_scope_id(m_context_token, id);
+    return id;
   }
 
   void set_atomic_sync_scope_id(unsigned scope_id) {
@@ -2902,6 +3591,7 @@ struct LLVMValueWrapper {
     require_instruction_opcodes<LLVMLoad, LLVMStore, LLVMFence, LLVMAtomicRMW,
                                 LLVMAtomicCmpXchg>(
         "atomic_sync_scope_id", "an atomic-capable memory instruction");
+    require_sync_scope_id("atomic_sync_scope_id", m_context_token, scope_id);
     LLVMSetAtomicSyncScopeID(m_ref, scope_id);
   }
 
@@ -3001,6 +3691,9 @@ struct LLVMValueWrapper {
   LLVMValueWrapper get_condition() const {
     check_valid();
     require_instruction_opcodes<LLVMBr>("condition");
+    if (!LLVMIsConditional(m_ref))
+      throw LLVMAssertionError("condition requires a conditional branch (check "
+                               "is_conditional first)");
     LLVMValueRef cond = LLVMGetCondition(m_ref);
     if (!cond)
       throw LLVMAssertionError(
@@ -3197,10 +3890,17 @@ struct LLVMValueWrapper {
     return LLVMValueWrapper(arg, m_context_token);
   }
 
+  void require_parent_block(const char *api_name) const {
+    if (!LLVMGetInstructionParent(m_ref))
+      throw LLVMAssertionError(std::string(api_name) +
+                               " requires an instruction in a basic block");
+  }
+
   // Instruction manipulation
   void remove_from_parent() {
     check_valid();
     require_instruction_value("remove_from_parent");
+    require_parent_block("remove_from_parent");
     LLVMInstructionRemoveFromParent(m_ref);
   }
 
@@ -3424,6 +4124,7 @@ struct LLVMValueWrapper {
     ty.check_valid();
     if (!LLVMIsConstant(m_ref))
       throw LLVMAssertionError("const_bitcast requires a constant value");
+    require_cast("const_bitcast", {LLVMBitCast}, m_ref, ty.m_ref);
     return LLVMValueWrapper(LLVMConstBitCast(m_ref, ty.m_ref), m_context_token);
   }
 
@@ -3474,6 +4175,7 @@ struct LLVMValueWrapper {
   void erase_from_parent() {
     check_valid();
     require_instruction_value("erase_from_parent");
+    require_parent_block("erase_from_parent");
     LLVMInstructionEraseFromParent(m_ref);
     m_ref = nullptr;
   }
@@ -3503,6 +4205,10 @@ struct LLVMValueWrapper {
       throw LLVMAssertionError(
           "replace_all_uses_with requires replacement value of identical type");
     }
+    // LLVM loops forever when replacing a value with itself. This can happen
+    // legitimately, e.g. when the builder folds `add x, 0` to `x`.
+    if (m_ref == new_value.m_ref)
+      return;
     LLVMReplaceAllUsesWith(m_ref, new_value.m_ref);
   }
 
@@ -3599,6 +4305,7 @@ struct LLVMBasicBlockWrapper {
   LLVMBasicBlockRef m_ref = nullptr;
   std::shared_ptr<ValidityToken> m_context_token;
   std::shared_ptr<ValidityToken> m_module_token;
+  PassEpoch m_pass_epoch;
 
   LLVMBasicBlockWrapper() = default;
   LLVMBasicBlockWrapper(
@@ -3606,7 +4313,8 @@ struct LLVMBasicBlockWrapper {
       std::shared_ptr<ValidityToken> module_token = nullptr)
       : m_ref(ref), m_context_token(std::move(context_token)),
         m_module_token(module_token ? std::move(module_token)
-                                    : module_token_for_basic_block(ref)) {}
+                                    : module_token_for_basic_block(ref)),
+        m_pass_epoch(m_module_token, m_context_token) {}
 
   bool operator==(const LLVMBasicBlockWrapper &other) const {
     return m_ref == other.m_ref;
@@ -3622,6 +4330,14 @@ struct LLVMBasicBlockWrapper {
       throw LLVMMemoryError("BasicBlock used after context was destroyed");
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("BasicBlock used after module was disposed");
+    m_pass_epoch.check("BasicBlock");
+  }
+
+  void require_parent_function(const char *api_name) const {
+    if (!LLVMGetBasicBlockParent(m_ref))
+      throw LLVMAssertionError(
+          std::string(api_name) +
+          " requires a basic block attached to a function");
   }
 
   std::string get_name() const {
@@ -3657,6 +4373,9 @@ struct LLVMBasicBlockWrapper {
 
   std::optional<LLVMBasicBlockWrapper> next_block() const {
     check_valid();
+    // LLVM-C walks the parent function's block list without checking for one.
+    if (!LLVMGetBasicBlockParent(m_ref))
+      return std::nullopt;
     LLVMBasicBlockRef next = LLVMGetNextBasicBlock(m_ref);
     if (!next)
       return std::nullopt;
@@ -3665,6 +4384,9 @@ struct LLVMBasicBlockWrapper {
 
   std::optional<LLVMBasicBlockWrapper> prev_block() const {
     check_valid();
+    // LLVM-C walks the parent function's block list without checking for one.
+    if (!LLVMGetBasicBlockParent(m_ref))
+      return std::nullopt;
     LLVMBasicBlockRef prev = LLVMGetPreviousBasicBlock(m_ref);
     if (!prev)
       return std::nullopt;
@@ -3794,6 +4516,7 @@ struct LLVMBasicBlockWrapper {
     if (!LLVMGetBasicBlockTerminator(m_ref))
       throw LLVMAssertionError(
           "split_basic_block requires a well-formed block with a terminator");
+    require_parent_function("split_basic_block");
 
     LLVMValueRef func = LLVMGetBasicBlockParent(m_ref);
     LLVMModuleRef mod = LLVMGetGlobalParent(func);
@@ -3930,6 +4653,7 @@ struct LLVMBasicBlockWrapper {
     if (!LLVMGetBasicBlockTerminator(m_ref))
       throw LLVMAssertionError(
           "split_basic_block_before requires a well-formed block with a terminator");
+    require_parent_function("split_basic_block_before");
 
     LLVMValueRef func = LLVMGetBasicBlockParent(m_ref);
     LLVMModuleRef mod = LLVMGetGlobalParent(func);
@@ -3996,22 +4720,28 @@ struct LLVMBasicBlockWrapper {
   void move_before(const LLVMBasicBlockWrapper &other) {
     check_valid();
     other.check_valid();
+    require_parent_function("move_before");
+    other.require_parent_function("move_before target");
     LLVMMoveBasicBlockBefore(m_ref, other.m_ref);
   }
 
   void move_after(const LLVMBasicBlockWrapper &other) {
     check_valid();
     other.check_valid();
+    require_parent_function("move_after");
+    other.require_parent_function("move_after target");
     LLVMMoveBasicBlockAfter(m_ref, other.m_ref);
   }
 
   void remove_from_parent() {
     check_valid();
+    require_parent_function("remove_from_parent");
     LLVMRemoveBasicBlockFromParent(m_ref);
   }
 
   void erase_from_parent() {
     check_valid();
+    require_parent_function("erase_from_parent");
     LLVMDeleteBasicBlock(m_ref);
     m_ref = nullptr;
   }
@@ -4204,12 +4934,15 @@ struct LLVMFunctionWrapper : LLVMValueWrapper {
           "append_existing_basic_block requires an unattached basic block");
     }
     LLVMAppendExistingBasicBlock(m_ref, bb.m_ref);
-    const_cast<LLVMBasicBlockWrapper &>(bb).m_module_token = m_module_token;
+    auto &attached = const_cast<LLVMBasicBlockWrapper &>(bb);
+    attached.m_module_token = m_module_token;
+    attached.m_pass_epoch = PassEpoch(m_module_token, m_context_token);
   }
 
   void erase() {
     check_valid();
     LLVMDeleteFunction(m_ref);
+    note_global_erased(m_ref, m_module_token, m_context_token);
     m_ref = nullptr;
   }
 
@@ -4389,6 +5122,7 @@ struct LLVMAttributeAccessorWrapper {
   std::shared_ptr<ValidityToken> m_module_token;
   unsigned m_idx = LLVMAttributeReturnIndex;
   LLVMAttributeAccessorTarget m_target = LLVMAttributeAccessorTarget::Function;
+  PassTrackedValue m_pass_tracking;
 
   LLVMAttributeAccessorWrapper() = default;
   LLVMAttributeAccessorWrapper(
@@ -4398,7 +5132,9 @@ struct LLVMAttributeAccessorWrapper {
       : m_ref(ref), m_context_token(std::move(context_token)),
         m_module_token(module_token ? std::move(module_token)
                                     : module_token_for_value(ref)),
-        m_idx(idx), m_target(target) {}
+        m_idx(idx), m_target(target),
+        m_pass_tracking(ref, module_for_value_if_parented(ref), m_module_token,
+                        m_context_token) {}
 
   static unsigned normalize_function_index(LLVMValueRef fn,
                                            const char *api_name, int idx) {
@@ -4485,6 +5221,7 @@ struct LLVMAttributeAccessorWrapper {
           "AttributeAccessor used after context was destroyed");
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("AttributeAccessor used after module was disposed");
+    m_pass_tracking.check(m_ref);
     if (m_target == LLVMAttributeAccessorTarget::Function) {
       if (!LLVMIsAFunction(m_ref)) {
         throw LLVMAssertionError(
@@ -4692,6 +5429,8 @@ inline LLVMValueWrapper LLVMTypeWrapper::constant_arbitrary_precision(
   if (!is_integer())
     throw LLVMAssertionError(
         "constant() with words requires integer type");
+  if (words.empty())
+    throw LLVMAssertionError("constant() requires at least one word");
   return LLVMValueWrapper(
       LLVMConstIntOfArbitraryPrecision(
           m_ref, static_cast<unsigned>(words.size()), words.data()),
@@ -4711,11 +5450,18 @@ LLVMTypeWrapper::real_constant_from_string(const std::string &text) const {
 
 inline LLVMValueWrapper LLVMTypeWrapper::null() const {
   check_valid();
+  if (!is_valid_member_type(m_ref) &&
+      LLVMGetTypeKind(m_ref) != LLVMTokenTypeKind)
+    throw_operand_error("null", "a type that has a null value", {m_ref});
   return LLVMValueWrapper(LLVMConstNull(m_ref), m_context_token);
 }
 
 inline LLVMValueWrapper LLVMTypeWrapper::all_ones() const {
   check_valid();
+  if (!TypeShape(m_ref).bits())
+    throw_operand_error("all_ones",
+                        "an integer or floating-point type (or a vector of it)",
+                        {m_ref});
   return LLVMValueWrapper(LLVMConstAllOnes(m_ref), m_context_token);
 }
 
@@ -4744,6 +5490,7 @@ LLVMTypeWrapper::vector_const(const Iterable<LLVMValueWrapper> &vals) const {
     }
     refs.push_back(v.m_ref);
   }
+  require_constant_members("vector_const", refs);
   return LLVMValueWrapper(
       LLVMConstVector(refs.data(), static_cast<unsigned>(refs.size())),
       m_context_token);
@@ -4761,6 +5508,9 @@ inline LLVMValueWrapper LLVMTypeWrapper::gep_const(
     idx.check_valid();
     idx_refs.push_back(idx.m_ref);
   }
+  require_constant_members("gep_const", {ptr.m_ref});
+  require_constant_members("gep_const", idx_refs);
+  require_gep_operands("gep_const", m_ref, ptr.m_ref, idx_refs);
   return LLVMValueWrapper(
       LLVMConstGEPWithNoWrapFlags(m_ref, ptr.m_ref, idx_refs.data(),
                                   static_cast<unsigned>(idx_refs.size()),
@@ -4905,6 +5655,8 @@ inline std::optional<LLVMBasicBlockWrapper>
 LLVMValueWrapper::get_unwind_dest() const {
   check_valid();
   require_terminator_instruction("unwind_dest");
+  require_instruction_opcodes<LLVMInvoke, LLVMCleanupRet, LLVMCatchSwitch>(
+      "unwind_dest", "an invoke, cleanupret or catchswitch");
   LLVMBasicBlockRef bb = LLVMGetUnwindDest(m_ref);
   // Unwind dest can be null for cleanupret and catchswitch
   if (!bb)
@@ -4916,6 +5668,11 @@ inline LLVMBasicBlockWrapper
 LLVMValueWrapper::get_successor(unsigned index) const {
   check_valid();
   require_terminator_instruction("get_successor");
+  unsigned count = LLVMGetNumSuccessors(m_ref);
+  if (index >= count)
+    throw LLVMAssertionError("Invalid successor index " +
+                             std::to_string(index) + " (num_successors=" +
+                             std::to_string(count) + ")");
   LLVMBasicBlockRef bb = LLVMGetSuccessor(m_ref, index);
   if (!bb)
     throw LLVMAssertionError("Invalid successor index");
@@ -4989,6 +5746,11 @@ LLVMValueWrapper::add_handler(const LLVMBasicBlockWrapper &handler) {
   check_valid();
   handler.check_valid();
   require_catchswitch_instruction("add_handler");
+  LLVMBasicBlockRef parent = LLVMGetInstructionParent(m_ref);
+  LLVMValueRef function = parent ? LLVMGetBasicBlockParent(parent) : nullptr;
+  if (function && LLVMGetBasicBlockParent(handler.m_ref) != function)
+    throw LLVMAssertionError(
+        "add_handler requires a block of the same function");
   LLVMAddHandler(m_ref, handler.m_ref);
 }
 
@@ -5002,6 +5764,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
   std::shared_ptr<ValidityToken> m_context_token;
   std::shared_ptr<ValidityToken> m_module_token;
   std::shared_ptr<ValidityToken> m_token;
+  PassEpoch m_position_epoch; // Validity of the insertion point
 
   // Constructor with basic block (position at end)
   LLVMBuilderWrapper(LLVMContextRef ctx,
@@ -5010,7 +5773,8 @@ struct LLVMBuilderWrapper : NoMoveCopy {
                      std::shared_ptr<ValidityToken> module_token = nullptr)
       : m_ctx_ref(ctx), m_context_token(std::move(context_token)),
         m_module_token(std::move(module_token)),
-        m_token(std::make_shared<ValidityToken>()) {
+        m_token(std::make_shared<ValidityToken>()),
+        m_position_epoch(m_module_token, m_context_token) {
     m_ref = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(m_ref, bb);
   }
@@ -5022,7 +5786,8 @@ struct LLVMBuilderWrapper : NoMoveCopy {
                      std::shared_ptr<ValidityToken> module_token = nullptr)
       : m_ctx_ref(ctx), m_context_token(std::move(context_token)),
         m_module_token(std::move(module_token)),
-        m_token(std::make_shared<ValidityToken>()) {
+        m_token(std::make_shared<ValidityToken>()),
+        m_position_epoch(m_module_token, m_context_token) {
     if (!LLVMIsAInstruction(inst))
       throw LLVMAssertionError("Builder position requires an instruction");
     if (!LLVMGetInstructionParent(inst))
@@ -5048,13 +5813,20 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     }
   }
 
-  void check_valid() const {
+  // Check everything except the insertion point. Sufficient for repositioning,
+  // which never looks at the previous position.
+  void check_alive() const {
     if (!m_ref)
       throw LLVMMemoryError("Builder has been disposed");
     if (!m_context_token || !m_context_token->is_valid())
       throw LLVMMemoryError("Builder used after context was destroyed");
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("Builder used after module was disposed");
+  }
+
+  void check_valid() const {
+    check_alive();
+    m_position_epoch.check("Builder insertion point");
   }
 
   void dispose() {
@@ -5067,19 +5839,30 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     }
   }
 
+  // Memory instructions compute alignments from the module's data layout, which
+  // LLVM dereferences without checking that there is one.
+  void require_module(const char *api_name) const {
+    if (!module_for_basic_block_if_parented(LLVMGetInsertBlock(m_ref)))
+      throw LLVMAssertionError(
+          std::string(api_name) +
+          " requires a builder positioned in a basic block that is attached to "
+          "a function");
+  }
+
   // Positioning
   void position_at_end(const LLVMBasicBlockWrapper &bb, bool before_dbg) {
-    check_valid();
+    check_alive();
     bb.check_valid();
     if (before_dbg) {
       LLVMPositionBuilderBeforeDbgRecords(m_ref, bb.m_ref, nullptr);
     } else {
       LLVMPositionBuilderAtEnd(m_ref, bb.m_ref);
     }
+    m_position_epoch = bb.m_pass_epoch;
   }
 
   void position_before(const LLVMValueWrapper &inst, bool before_dbg) {
-    check_valid();
+    check_alive();
     inst.check_valid();
     if (!inst.is_a_instruction())
       throw LLVMAssertionError("position_before requires an instruction value");
@@ -5091,6 +5874,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     } else {
       LLVMPositionBuilderBefore(m_ref, inst.m_ref);
     }
+    m_position_epoch = inst.m_pass_tracking.m_epoch;
   }
 
   std::optional<LLVMBasicBlockWrapper> insert_block() const {
@@ -5123,7 +5907,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
 
   void position_at(const LLVMBasicBlockWrapper &bb,
                    const LLVMValueWrapper &inst) {
-    check_valid();
+    check_alive();
     bb.check_valid();
     inst.check_valid();
     if (!inst.is_a_instruction())
@@ -5133,11 +5917,13 @@ struct LLVMBuilderWrapper : NoMoveCopy {
           "position_at requires inst to belong to the provided basic block");
     }
     LLVMPositionBuilder(m_ref, bb.m_ref, inst.m_ref);
+    m_position_epoch = bb.m_pass_epoch;
   }
 
   void clear_insertion_position() {
-    check_valid();
+    check_alive();
     LLVMClearInsertionPosition(m_ref);
+    m_position_epoch = PassEpoch(); // No position left to invalidate
   }
 
   // Arithmetic operations
@@ -5146,6 +5932,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("add", LLVMAdd, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildAdd(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5157,6 +5944,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("nsw_add", LLVMAdd, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildNSWAdd(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5168,6 +5956,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("nuw_add", LLVMAdd, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildNUWAdd(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5178,6 +5967,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("sub", LLVMSub, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildSub(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5189,6 +5979,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("nsw_sub", LLVMSub, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildNSWSub(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5200,6 +5991,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("nuw_sub", LLVMSub, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildNUWSub(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5210,6 +6002,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("mul", LLVMMul, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildMul(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5221,6 +6014,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("nsw_mul", LLVMMul, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildNSWMul(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5232,6 +6026,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("nuw_mul", LLVMMul, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildNUWMul(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5243,6 +6038,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("sdiv", LLVMSDiv, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildSDiv(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5254,6 +6050,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("udiv", LLVMUDiv, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildUDiv(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5265,6 +6062,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("exact_sdiv", LLVMSDiv, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildExactSDiv(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5276,6 +6074,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("exact_udiv", LLVMUDiv, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildExactUDiv(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5287,6 +6086,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("srem", LLVMSRem, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildSRem(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5298,6 +6098,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("urem", LLVMURem, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildURem(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5310,6 +6111,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("fadd", LLVMFAdd, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildFAdd(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5321,6 +6123,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("fsub", LLVMFSub, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildFSub(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5332,6 +6135,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("fmul", LLVMFMul, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildFMul(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5343,6 +6147,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("fdiv", LLVMFDiv, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildFDiv(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5354,6 +6159,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("frem", LLVMFRem, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildFRem(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5364,6 +6170,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
                        const std::string &name = "") {
     check_valid();
     val.check_valid();
+    require_binary_operands("neg", LLVMSub, val.m_ref, val.m_ref);
     return LLVMValueWrapper(LLVMBuildNeg(m_ref, val.m_ref, name.c_str()),
                             m_context_token);
   }
@@ -5372,6 +6179,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
                            const std::string &name = "") {
     check_valid();
     val.check_valid();
+    require_binary_operands("nsw_neg", LLVMSub, val.m_ref, val.m_ref);
     return LLVMValueWrapper(LLVMBuildNSWNeg(m_ref, val.m_ref, name.c_str()),
                             m_context_token);
   }
@@ -5380,6 +6188,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
                         const std::string &name = "") {
     check_valid();
     val.check_valid();
+    require_binary_operands("fneg", LLVMFSub, val.m_ref, val.m_ref);
     return LLVMValueWrapper(LLVMBuildFNeg(m_ref, val.m_ref, name.c_str()),
                             m_context_token);
   }
@@ -5388,6 +6197,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
                         const std::string &name = "") {
     check_valid();
     val.check_valid();
+    require_binary_operands("not", LLVMXor, val.m_ref, val.m_ref);
     return LLVMValueWrapper(LLVMBuildNot(m_ref, val.m_ref, name.c_str()),
                             m_context_token);
   }
@@ -5398,6 +6208,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("shl", LLVMShl, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildShl(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5409,6 +6220,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("lshr", LLVMLShr, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildLShr(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5420,6 +6232,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("ashr", LLVMAShr, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildAShr(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5431,6 +6244,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("and", LLVMAnd, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildAnd(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5441,6 +6255,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("or", LLVMOr, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildOr(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5452,6 +6267,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("xor", LLVMXor, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildXor(m_ref, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5464,6 +6280,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("binop", opcode, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildBinOp(m_ref, opcode, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5474,6 +6291,8 @@ struct LLVMBuilderWrapper : NoMoveCopy {
                                 const std::string &name = "") {
     check_valid();
     ty.check_valid();
+    require_module("alloca");
+    require_sized_type("alloca", ty.m_ref);
     return LLVMValueWrapper(LLVMBuildAlloca(m_ref, ty.m_ref, name.c_str()),
                             m_context_token);
   }
@@ -5484,6 +6303,11 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     ty.check_valid();
     count.check_valid();
+    require_module("alloca");
+    require_sized_type("alloca", ty.m_ref);
+    if (LLVMGetTypeKind(LLVMTypeOf(count.m_ref)) != LLVMIntegerTypeKind)
+      throw_operand_error("alloca", "an integer count",
+                          {LLVMTypeOf(count.m_ref)});
     return LLVMValueWrapper(
         LLVMBuildArrayAlloca(m_ref, ty.m_ref, count.m_ref, name.c_str()),
         m_context_token);
@@ -5494,6 +6318,9 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     ty.check_valid();
     ptr.check_valid();
+    require_module("load");
+    require_sized_type("load", ty.m_ref);
+    require_pointer_operand("load", ptr.m_ref);
     return LLVMValueWrapper(
         LLVMBuildLoad2(m_ref, ty.m_ref, ptr.m_ref, name.c_str()),
         m_context_token);
@@ -5504,6 +6331,9 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ptr.check_valid();
+    require_module("store");
+    require_sized_type("store", LLVMTypeOf(val.m_ref));
+    require_pointer_operand("store", ptr.m_ref);
     return LLVMValueWrapper(LLVMBuildStore(m_ref, val.m_ref, ptr.m_ref),
                             m_context_token);
   }
@@ -5520,6 +6350,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       idx.check_valid();
       idx_refs.push_back(idx.m_ref);
     }
+    require_gep_operands("gep", ty.m_ref, ptr.m_ref, idx_refs);
     return LLVMValueWrapper(
         LLVMBuildGEP2(m_ref, ty.m_ref, ptr.m_ref, idx_refs.data(),
                       static_cast<unsigned>(idx_refs.size()), name.c_str()),
@@ -5539,6 +6370,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       idx.check_valid();
       idx_refs.push_back(idx.m_ref);
     }
+    require_gep_operands("inbounds_gep", ty.m_ref, ptr.m_ref, idx_refs);
     return LLVMValueWrapper(
         LLVMBuildInBoundsGEP2(m_ref, ty.m_ref, ptr.m_ref, idx_refs.data(),
                               static_cast<unsigned>(idx_refs.size()),
@@ -5552,6 +6384,11 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     ty.check_valid();
     ptr.check_valid();
+    if (!TypeShape(LLVMTypeOf(ptr.m_ref)).is_ptr())
+      throw_operand_error("struct_gep", "a pointer operand",
+                          {LLVMTypeOf(ptr.m_ref)});
+    require_sized_type("struct_gep", ty.m_ref);
+    require_aggregate_member("struct_gep", ty.m_ref, idx);
     return LLVMValueWrapper(
         LLVMBuildStructGEP2(m_ref, ty.m_ref, ptr.m_ref, idx, name.c_str()),
         m_context_token);
@@ -5564,6 +6401,13 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    TypeShape shape(LLVMTypeOf(lhs.m_ref));
+    if (LLVMTypeOf(lhs.m_ref) != LLVMTypeOf(rhs.m_ref) ||
+        (!shape.is_int() && !shape.is_ptr()))
+      throw_operand_error("icmp",
+                          "two integer or pointer operands (or vectors of "
+                          "them) of the same type",
+                          {LLVMTypeOf(lhs.m_ref), LLVMTypeOf(rhs.m_ref)});
     return LLVMValueWrapper(
         LLVMBuildICmp(m_ref, pred, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5575,6 +6419,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     lhs.check_valid();
     rhs.check_valid();
+    require_binary_operands("fcmp", LLVMFSub, lhs.m_ref, rhs.m_ref);
     return LLVMValueWrapper(
         LLVMBuildFCmp(m_ref, pred, lhs.m_ref, rhs.m_ref, name.c_str()),
         m_context_token);
@@ -5599,6 +6444,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("trunc", {LLVMTrunc}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildTrunc(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5609,6 +6455,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("zext", {LLVMZExt}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildZExt(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5619,6 +6466,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("sext", {LLVMSExt}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildSExt(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5630,6 +6478,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("fptrunc", {LLVMFPTrunc}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildFPTrunc(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5640,6 +6489,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("fpext", {LLVMFPExt}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildFPExt(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5651,6 +6501,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("fptosi", {LLVMFPToSI}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildFPToSI(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5662,6 +6513,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("fptoui", {LLVMFPToUI}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildFPToUI(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5673,6 +6525,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("sitofp", {LLVMSIToFP}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildSIToFP(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5684,6 +6537,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("uitofp", {LLVMUIToFP}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildUIToFP(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5695,6 +6549,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("ptrtoint", {LLVMPtrToInt}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildPtrToInt(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5706,6 +6561,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("inttoptr", {LLVMIntToPtr}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildIntToPtr(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5717,6 +6573,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("bitcast", {LLVMBitCast}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildBitCast(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5728,6 +6585,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("int_cast2", {LLVMTrunc, LLVMZExt, LLVMBitCast}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildIntCast2(m_ref, val.m_ref, ty.m_ref, is_signed, name.c_str()),
         m_context_token);
@@ -5740,6 +6598,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("addrspacecast", {LLVMAddrSpaceCast}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildAddrSpaceCast(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5752,6 +6611,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("zext_or_bitcast", {LLVMZExt, LLVMBitCast}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildZExtOrBitCast(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5763,6 +6623,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("sext_or_bitcast", {LLVMSExt, LLVMBitCast}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildSExtOrBitCast(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5774,6 +6635,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("trunc_or_bitcast", {LLVMTrunc, LLVMBitCast}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildTruncOrBitCast(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5785,6 +6647,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("pointer_cast", {LLVMPtrToInt, LLVMBitCast, LLVMAddrSpaceCast}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildPointerCast(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5796,6 +6659,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("fp_cast", {LLVMFPTrunc, LLVMFPExt, LLVMBitCast}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildFPCast(m_ref, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5807,6 +6671,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     val.check_valid();
     ty.check_valid();
+    require_cast("cast", {op}, val.m_ref, ty.m_ref);
     return LLVMValueWrapper(
         LLVMBuildCast(m_ref, op, val.m_ref, ty.m_ref, name.c_str()),
         m_context_token);
@@ -5874,12 +6739,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       arg.check_valid();
       arg_refs.push_back(arg.m_ref);
     }
-    if (!func_ty.is_function()) {
-      throw LLVMAssertionError("Attempting to pass non-function type to call");
-    }
-    if (func_ty.get_return_type().is_void() && !name.empty()) {
-      throw LLVMAssertionError("Cannot name call to function returning void");
-    }
+    require_call_operands("call", func_ty.m_ref, func.m_ref, arg_refs, name);
     return LLVMValueWrapper(
         LLVMBuildCall2(m_ref, func_ty.m_ref, func.m_ref, arg_refs.data(),
                        static_cast<unsigned>(arg_refs.size()), name.c_str()),
@@ -5905,10 +6765,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       arg.check_valid();
       arg_refs.push_back(arg.m_ref);
     }
-    LLVMTypeRef ret_ty = LLVMGetReturnType(func_ty);
-    if (LLVMGetTypeKind(ret_ty) == LLVMVoidTypeKind && !name.empty()) {
-      throw LLVMAssertionError("Cannot name call to function returning void");
-    }
+    require_call_operands("call", func_ty, func.m_ref, arg_refs, name);
     return LLVMValueWrapper(
         LLVMBuildCall2(m_ref, func_ty, func.m_ref, arg_refs.data(),
                        static_cast<unsigned>(arg_refs.size()), name.c_str()),
@@ -5971,6 +6828,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     if (LLVMGetTypeKind(ret_ty) == LLVMVoidTypeKind && !name_hint.empty()) {
       throw LLVMAssertionError("Cannot name call to intrinsic returning void");
     }
+    require_call_operands("intrinsic", func_ty, decl, arg_refs, name_hint);
 
     return LLVMValueWrapper(
         LLVMBuildCall2(m_ref, func_ty, decl, arg_refs.data(),
@@ -6019,6 +6877,8 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       arg_refs.push_back(arg.m_ref);
     }
 
+    require_call_operands("invoke_with_operand_bundles", fn_ty.m_ref, fn.m_ref,
+                          arg_refs, name);
     return LLVMValueWrapper(
         LLVMBuildInvokeWithOperandBundles(
             m_ref, fn_ty.m_ref, fn.m_ref, arg_refs.data(),
@@ -6046,10 +6906,8 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       arg_refs.push_back(arg.m_ref);
     }
 
-    if (fn_ty.get_return_type().is_void() && !name.empty()) {
-      throw LLVMAssertionError("Cannot name call to function returning void");
-    }
-
+    require_call_operands("call_with_operand_bundles", fn_ty.m_ref, fn.m_ref,
+                          arg_refs, name);
     return LLVMValueWrapper(
         LLVMBuildCallWithOperandBundles(
             m_ref, fn_ty.m_ref, fn.m_ref, arg_refs.data(),
@@ -6086,6 +6944,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       arg_refs.push_back(arg.m_ref);
     }
 
+    require_call_operands("callbr", fn_ty.m_ref, fn.m_ref, arg_refs, name);
     return LLVMValueWrapper(
         LLVMBuildCallBr(m_ref, fn_ty.m_ref, fn.m_ref, default_dest.m_ref,
                         dest_refs.data(),
@@ -6197,6 +7056,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
                                  const std::string &name = "") {
     check_valid();
     agg.check_valid();
+    require_aggregate_member("extract_value", LLVMTypeOf(agg.m_ref), index);
     return LLVMValueWrapper(
         LLVMBuildExtractValue(m_ref, agg.m_ref, index, name.c_str()),
         m_context_token);
@@ -6209,6 +7069,12 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     agg.check_valid();
     val.check_valid();
+    LLVMTypeRef member_ty = require_aggregate_member(
+        "insert_value", LLVMTypeOf(agg.m_ref), index);
+    if (LLVMTypeOf(val.m_ref) != member_ty)
+      throw_operand_error("insert_value",
+                          "a value of type " + type_string(member_ty),
+                          {LLVMTypeOf(val.m_ref)});
     return LLVMValueWrapper(
         LLVMBuildInsertValue(m_ref, agg.m_ref, val.m_ref, index, name.c_str()),
         m_context_token);
@@ -6221,6 +7087,11 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     vec.check_valid();
     index.check_valid();
+    TypeShape shape(LLVMTypeOf(vec.m_ref));
+    TypeShape index_shape(LLVMTypeOf(index.m_ref));
+    if (!shape.is_vector || index_shape.is_vector || !index_shape.is_int())
+      throw_operand_error("extract_element", "a vector and an integer index",
+                          {LLVMTypeOf(vec.m_ref), LLVMTypeOf(index.m_ref)});
     return LLVMValueWrapper(
         LLVMBuildExtractElement(m_ref, vec.m_ref, index.m_ref, name.c_str()),
         m_context_token);
@@ -6235,6 +7106,13 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     vec.check_valid();
     val.check_valid();
     index.check_valid();
+    TypeShape shape(LLVMTypeOf(vec.m_ref));
+    TypeShape index_shape(LLVMTypeOf(index.m_ref));
+    if (!shape.is_vector || index_shape.is_vector || !index_shape.is_int() ||
+        LLVMTypeOf(val.m_ref) != shape.element)
+      throw_operand_error("insert_element", "a vector, a value of its element type and an integer index",
+                          {LLVMTypeOf(vec.m_ref), LLVMTypeOf(val.m_ref),
+                           LLVMTypeOf(index.m_ref)});
     return LLVMValueWrapper(LLVMBuildInsertElement(m_ref, vec.m_ref, val.m_ref,
                                                    index.m_ref, name.c_str()),
                             m_context_token);
@@ -6249,6 +7127,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     v1.check_valid();
     v2.check_valid();
     mask.check_valid();
+    require_shuffle_operands("shuffle_vector", v1.m_ref, v2.m_ref, mask.m_ref);
     return LLVMValueWrapper(LLVMBuildShuffleVector(m_ref, v1.m_ref, v2.m_ref,
                                                    mask.m_ref, name.c_str()),
                             m_context_token);
@@ -6263,6 +7142,11 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       throw LLVMAssertionError("vector_splat requires count > 0");
 
     LLVMTypeRef elem_ty = LLVMTypeOf(val.m_ref);
+    TypeShape shape(elem_ty);
+    if (shape.is_vector || (!shape.is_int() && !shape.is_fp() && !shape.is_ptr()))
+      throw_operand_error("vector_splat",
+                          "an integer, floating-point or pointer value",
+                          {elem_ty});
     LLVMTypeRef vec_ty = LLVMVectorType(elem_ty, count);
     LLVMTypeRef mask_elem_ty = LLVMInt32TypeInContext(LLVMGetTypeContext(elem_ty));
     LLVMTypeRef mask_ty = LLVMVectorType(mask_elem_ty, count);
@@ -6306,6 +7190,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       idx_refs.push_back(idx.m_ref);
     }
 
+    require_gep_operands("gep_with_no_wrap_flags", ty.m_ref, ptr.m_ref, idx_refs);
     return LLVMValueWrapper(
         LLVMBuildGEPWithNoWrapFlags(m_ref, ty.m_ref, ptr.m_ref, idx_refs.data(),
                                     static_cast<unsigned>(idx_refs.size()),
@@ -6322,6 +7207,9 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     ptr.check_valid();
     val.check_valid();
+    require_module("atomic_rmw");
+    require_pointer_operand("atomic_rmw", ptr.m_ref);
+    require_sized_type("atomic_rmw", LLVMTypeOf(val.m_ref));
     return LLVMValueWrapper(LLVMBuildAtomicRMW(m_ref, op, ptr.m_ref, val.m_ref,
                                                ordering, single_thread),
                             m_context_token);
@@ -6336,6 +7224,11 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     check_valid();
     ptr.check_valid();
     val.check_valid();
+    require_module("atomic_rmw_sync_scope");
+    require_pointer_operand("atomic_rmw_sync_scope", ptr.m_ref);
+    require_sized_type("atomic_rmw_sync_scope", LLVMTypeOf(val.m_ref));
+    require_sync_scope_id("atomic_rmw_sync_scope", m_context_token,
+                          sync_scope_id);
     return LLVMValueWrapper(LLVMBuildAtomicRMWSyncScope(m_ref, op, ptr.m_ref,
                                                         val.m_ref, ordering,
                                                         sync_scope_id),
@@ -6353,6 +7246,13 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     ptr.check_valid();
     cmp.check_valid();
     new_val.check_valid();
+    require_module("atomic_cmpxchg");
+    require_pointer_operand("atomic_cmpxchg", ptr.m_ref);
+    require_sized_type("atomic_cmpxchg", LLVMTypeOf(new_val.m_ref));
+    if (LLVMTypeOf(cmp.m_ref) != LLVMTypeOf(new_val.m_ref))
+      throw_operand_error("atomic_cmpxchg",
+                          "compare and new values of the same type",
+                          {LLVMTypeOf(cmp.m_ref), LLVMTypeOf(new_val.m_ref)});
     return LLVMValueWrapper(
         LLVMBuildAtomicCmpXchg(m_ref, ptr.m_ref, cmp.m_ref, new_val.m_ref,
                                success_ordering, failure_ordering,
@@ -6369,6 +7269,15 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     ptr.check_valid();
     cmp.check_valid();
     new_val.check_valid();
+    require_module("atomic_cmpxchg_sync_scope");
+    require_pointer_operand("atomic_cmpxchg_sync_scope", ptr.m_ref);
+    require_sized_type("atomic_cmpxchg_sync_scope", LLVMTypeOf(new_val.m_ref));
+    if (LLVMTypeOf(cmp.m_ref) != LLVMTypeOf(new_val.m_ref))
+      throw_operand_error("atomic_cmpxchg_sync_scope",
+                          "compare and new values of the same type",
+                          {LLVMTypeOf(cmp.m_ref), LLVMTypeOf(new_val.m_ref)});
+    require_sync_scope_id("atomic_cmpxchg_sync_scope", m_context_token,
+                          sync_scope_id);
     return LLVMValueWrapper(
         LLVMBuildAtomicCmpXchgSyncScope(m_ref, ptr.m_ref, cmp.m_ref,
                                         new_val.m_ref, success_ordering,
@@ -6391,6 +7300,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
                                     unsigned sync_scope_id,
                                     const std::string &name = "") {
     check_valid();
+    require_sync_scope_id("fence_sync_scope", m_context_token, sync_scope_id);
     return LLVMValueWrapper(
         LLVMBuildFenceSyncScope(m_ref, ordering, sync_scope_id, name.c_str()),
         m_context_token);
@@ -6805,7 +7715,13 @@ struct LLVMModuleWrapper : NoMoveCopy {
   void link_module(LLVMModuleWrapper &src) {
     check_valid();
     src.check_valid();
-    if (LLVMLinkModules2(m_ref, src.m_ref)) {
+    bool failed = LLVMLinkModules2(m_ref, src.m_ref);
+    // Linking replaces declarations, even if it fails later on.
+    if (m_token)
+      m_token->globals_changed();
+    if (m_context_token)
+      m_context_token->globals_changed();
+    if (failed) {
       throw LLVMError("Failed to link modules");
     }
     // LLVMLinkModules2 destroys the source module, so mark it as disposed
@@ -7462,7 +8378,9 @@ struct LLVMContextWrapper : NoMoveCopy {
   // Get sync scope ID for a named synchronization scope
   unsigned get_sync_scope_id(const std::string &name) {
     check_valid();
-    return LLVMGetSyncScopeID(m_ref, name.c_str(), name.size());
+    unsigned id = LLVMGetSyncScopeID(m_ref, name.c_str(), name.size());
+    note_sync_scope_id(m_token, id);
+    return id;
   }
 
   LLVMTypeWrapper
@@ -7641,10 +8559,26 @@ struct LLVMBuilderManager : NoMoveCopy {
   std::optional<LLVMBasicBlockRef> m_initial_bb;
   std::optional<LLVMValueRef> m_initial_inst;
   bool m_before_dbg = true; // Only used with m_initial_inst
+  PassEpoch m_position_epoch;
 
   explicit LLVMBuilderManager(LLVMContextWrapper *context)
       : m_context(context),
         m_context_token(context ? context->m_token : nullptr) {}
+
+  void set_position(LLVMBasicBlockRef bb,
+                    std::shared_ptr<ValidityToken> module_token) {
+    m_initial_bb = bb;
+    m_module_token = std::move(module_token);
+    m_position_epoch = PassEpoch(m_module_token, m_context_token);
+  }
+
+  void set_position(LLVMValueRef inst, bool before_dbg,
+                    std::shared_ptr<ValidityToken> module_token) {
+    m_initial_inst = inst;
+    m_before_dbg = before_dbg;
+    m_module_token = std::move(module_token);
+    m_position_epoch = PassEpoch(m_module_token, m_context_token);
+  }
 
   LLVMBuilderWrapper &enter() {
     if (m_disposed)
@@ -7658,6 +8592,7 @@ struct LLVMBuilderManager : NoMoveCopy {
       throw LLVMMemoryError("Builder's context has been destroyed");
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("Builder's module has been disposed");
+    m_position_epoch.check("Builder insertion point");
     m_context->check_valid();
 
     // Create builder with position
@@ -7720,8 +8655,7 @@ LLVMContextWrapper::create_builder(const LLVMBasicBlockWrapper &bb) {
         "Context.create_builder requires a basic block from this context");
   }
   auto manager = new LLVMBuilderManager(this);
-  manager->m_module_token = bb.m_module_token;
-  manager->m_initial_bb = bb.m_ref;
+  manager->set_position(bb.m_ref, bb.m_module_token);
   return manager;
 }
 
@@ -7740,9 +8674,7 @@ LLVMContextWrapper::create_builder(const LLVMValueWrapper &inst,
         "Context.create_builder requires an instruction from this context");
   }
   auto manager = new LLVMBuilderManager(this);
-  manager->m_module_token = inst.m_module_token;
-  manager->m_initial_inst = inst.m_ref;
-  manager->m_before_dbg = before_dbg;
+  manager->set_position(inst.m_ref, before_dbg, inst.m_module_token);
   return manager;
 }
 
@@ -7759,7 +8691,6 @@ LLVMBuilderManager *LLVMBasicBlockWrapper::create_builder(
   LLVMContextWrapper *ctx =
       const_cast<LLVMBasicBlockWrapper *>(this)->context();
   auto manager = new LLVMBuilderManager(ctx);
-  manager->m_module_token = m_module_token;
 
   if (first_non_phi) {
     LLVMValueRef inst = LLVMGetFirstInstruction(m_ref);
@@ -7767,13 +8698,12 @@ LLVMBuilderManager *LLVMBasicBlockWrapper::create_builder(
       inst = LLVMGetNextInstruction(inst);
     }
     if (inst) {
-      manager->m_initial_inst = inst;
-      manager->m_before_dbg = true;
+      manager->set_position(inst, true, m_module_token);
     } else {
-      manager->m_initial_bb = m_ref;
+      manager->set_position(m_ref, m_module_token);
     }
   } else {
-    manager->m_initial_bb = m_ref;
+    manager->set_position(m_ref, m_module_token);
   }
   return manager;
 }
@@ -7807,9 +8737,7 @@ LLVMBuilderManager *LLVMValueWrapper::create_builder(bool before_dbg) const {
   // Get the context for this value
   LLVMContextWrapper *ctx = get_context();
   auto manager = new LLVMBuilderManager(ctx);
-  manager->m_module_token = m_module_token;
-  manager->m_initial_inst = m_ref;
-  manager->m_before_dbg = before_dbg;
+  manager->set_position(m_ref, before_dbg, m_module_token);
   return manager;
 }
 
@@ -8379,6 +9307,8 @@ void global_delete(LLVMValueWrapper &global) {
   global.check_valid();
   global.require_global_variable("delete_global");
   LLVMDeleteGlobal(global.m_ref);
+  note_global_erased(global.m_ref, global.m_module_token,
+                     global.m_context_token);
   global.m_ref = nullptr;
 }
 
@@ -8752,8 +9682,11 @@ struct LLVMTargetMachineWrapper : NoMoveCopy {
     check_valid();
     mod.check_valid();
     char *error = nullptr;
-    if (LLVMTargetMachineEmitToFile(m_ref, mod.m_ref, filename.c_str(),
-                                    file_type, &error)) {
+    LLVMBool failed = LLVMTargetMachineEmitToFile(
+        m_ref, mod.m_ref, filename.c_str(), file_type, &error);
+    // Codegen runs IR passes (e.g. CodeGenPrepare) directly on the module.
+    advance_pass_epoch(mod.m_token, mod.m_context_token);
+    if (failed) {
       std::string msg = error ? error : "Unknown error";
       if (error)
         LLVMDisposeMessage(error);
@@ -8770,8 +9703,11 @@ struct LLVMTargetMachineWrapper : NoMoveCopy {
     mod.check_valid();
     LLVMMemoryBufferRef buf = nullptr;
     char *error = nullptr;
-    if (LLVMTargetMachineEmitToMemoryBuffer(m_ref, mod.m_ref, file_type, &error,
-                                            &buf)) {
+    LLVMBool failed = LLVMTargetMachineEmitToMemoryBuffer(
+        m_ref, mod.m_ref, file_type, &error, &buf);
+    // Codegen runs IR passes (e.g. CodeGenPrepare) directly on the module.
+    advance_pass_epoch(mod.m_token, mod.m_context_token);
+    if (failed) {
       std::string msg = error ? error : "Unknown error";
       if (error)
         LLVMDisposeMessage(error);
@@ -8952,6 +9888,7 @@ void run_passes(LLVMModuleWrapper &mod, const std::string &passes,
   }
 
   LLVMErrorRef err = LLVMRunPasses(mod.m_ref, passes.c_str(), tm_ref, opts_ref);
+  advance_pass_epoch(mod.m_token, mod.m_context_token);
   if (owned_opts)
     LLVMDisposePassBuilderOptions(owned_opts);
   if (err) {
@@ -8998,8 +9935,10 @@ void run_passes_on_function(LLVMFunctionWrapper &fn, const std::string &passes,
     opts_ref = owned_opts;
   }
 
+  auto module_token = module_token_for_module(LLVMGetGlobalParent(fn.m_ref));
   LLVMErrorRef err = LLVMRunPassesOnFunction(fn.m_ref, passes.c_str(), tm_ref,
                                              opts_ref);
+  advance_pass_epoch(module_token, fn.m_context_token);
   if (owned_opts)
     LLVMDisposePassBuilderOptions(owned_opts);
   if (err) {
@@ -10521,6 +11460,7 @@ struct LLVMMetadataWrapper {
   LLVMContextRef m_ctx_ref = nullptr;
   std::shared_ptr<ValidityToken> m_context_token;
   std::shared_ptr<ValidityToken> m_module_token;
+  PassEpoch m_pass_epoch; // Only set if passes can free the wrapped value
 
   LLVMMetadataWrapper() = default;
   LLVMMetadataWrapper(
@@ -10528,7 +11468,11 @@ struct LLVMMetadataWrapper {
       LLVMContextRef ctx = nullptr,
       std::shared_ptr<ValidityToken> module_token = nullptr)
       : m_ref(ref), m_ctx_ref(ctx), m_context_token(std::move(context_token)),
-        m_module_token(std::move(module_token)) {}
+        m_module_token(std::move(module_token)) {
+    // LocalAsMetadata is freed together with the instruction it wraps.
+    if (ref && LLVMGetMetadataKind(ref) == LLVMLocalAsMetadataMetadataKind)
+      m_pass_epoch = PassEpoch(m_module_token, m_context_token);
+  }
 
   void check_valid() const {
     if (!m_ref)
@@ -10537,6 +11481,7 @@ struct LLVMMetadataWrapper {
       throw LLVMMemoryError("Metadata used after context was destroyed");
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("Metadata used after module was disposed");
+    m_pass_epoch.check("Metadata");
   }
 
   unsigned kind() const {
@@ -10693,6 +11638,7 @@ struct LLVMMetadataMapWrapper {
   LLVMContextRef m_ctx_ref = nullptr;
   std::shared_ptr<ValidityToken> m_context_token;
   std::shared_ptr<ValidityToken> m_module_token;
+  PassTrackedValue m_pass_tracking;
 
   LLVMMetadataMapWrapper() = default;
   LLVMMetadataMapWrapper(LLVMValueRef value, LLVMContextRef ctx,
@@ -10700,7 +11646,9 @@ struct LLVMMetadataMapWrapper {
                          std::shared_ptr<ValidityToken> module_token)
       : m_value_ref(value), m_ctx_ref(ctx),
         m_context_token(std::move(context_token)),
-        m_module_token(std::move(module_token)) {}
+        m_module_token(std::move(module_token)),
+        m_pass_tracking(value, module_for_value_if_parented(value),
+                        m_module_token, m_context_token) {}
 
   void check_valid() const {
     if (!m_value_ref)
@@ -10711,6 +11659,7 @@ struct LLVMMetadataMapWrapper {
       throw LLVMMemoryError("Metadata view used after context was destroyed");
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("Metadata view used after module was disposed");
+    m_pass_tracking.check(m_value_ref);
     if (!LLVMIsAInstruction(m_value_ref) && !LLVMIsAGlobalValue(m_value_ref)) {
       throw LLVMAssertionError(
           "metadata view requires an instruction or global value");
@@ -11106,8 +12055,13 @@ inline LLVMMetadataWrapper LLVMValueWrapper::as_metadata() const {
   LLVMTypeRef ty = LLVMTypeOf(m_ref);
   if (ty)
     ctx_ref = LLVMGetTypeContext(ty);
-  return LLVMMetadataWrapper(LLVMValueAsMetadata(m_ref), m_context_token,
-                             ctx_ref, m_module_token);
+  LLVMMetadataWrapper md(LLVMValueAsMetadata(m_ref), m_context_token, ctx_ref,
+                         m_module_token);
+  // ValueAsMetadata is freed together with the value. There is no way back from
+  // the metadata to the value in LLVM-C, so expire it even for globals.
+  if (m_pass_tracking.m_kind != PassTrackedValue::Kind::Untracked)
+    md.m_pass_epoch = PassEpoch(m_pass_tracking.m_epoch.m_source, nullptr);
+  return md;
 }
 
 inline LLVMMetadataMapWrapper LLVMValueWrapper::metadata() const {
@@ -11132,6 +12086,14 @@ inline void LLVMValueWrapper::replace_md_node_operand_with(
     unsigned index, const LLVMMetadataWrapper &replacement) {
   check_valid();
   replacement.check_valid();
+  if (!LLVMIsAMDNode(m_ref) || LLVMIsAValueAsMetadata(m_ref))
+    throw LLVMAssertionError(
+        "replace_md_node_operand_with requires a metadata node value");
+  unsigned count = LLVMGetMDNodeNumOperands(m_ref);
+  if (index >= count)
+    throw LLVMAssertionError(
+        "replace_md_node_operand_with: operand index " + std::to_string(index) +
+        " out of range (num_operands=" + std::to_string(count) + ")");
   LLVMReplaceMDNodeOperandWith(m_ref, index, replacement.m_ref);
 }
 
@@ -12415,8 +13377,7 @@ LLVMModuleWrapper::create_builder(const LLVMBasicBlockWrapper &bb) {
         "create_builder requires a block belonging to this module");
   }
   auto manager = new LLVMBuilderManager(get_context());
-  manager->m_module_token = m_token;
-  manager->m_initial_bb = bb.m_ref;
+  manager->set_position(bb.m_ref, m_token);
   return manager;
 }
 
@@ -12439,9 +13400,7 @@ LLVMModuleWrapper::create_builder(const LLVMValueWrapper &inst,
         "create_builder requires an instruction belonging to this module");
   }
   auto manager = new LLVMBuilderManager(get_context());
-  manager->m_module_token = m_token;
-  manager->m_initial_inst = inst.m_ref;
-  manager->m_before_dbg = before_dbg;
+  manager->set_position(inst.m_ref, before_dbg, m_token);
   return manager;
 }
 
@@ -13476,6 +14435,7 @@ Valid when:
           v.check_valid();
           refs.push_back(v.m_ref);
         }
+        require_array_const_members(self.m_ref, refs);
         return LLVMValueWrapper(
             LLVMConstArray2(self.m_ref, refs.data(), refs.size()),
             self.m_context_token);
@@ -13492,6 +14452,21 @@ Valid when:
           v.check_valid();
           refs.push_back(v.m_ref);
         }
+        if (LLVMGetTypeKind(self.m_ref) != LLVMStructTypeKind ||
+            LLVMIsOpaqueStruct(self.m_ref) ||
+            LLVMCountStructElementTypes(self.m_ref) != refs.size())
+          throw_operand_error("named_struct_const",
+                              "a struct type with " +
+                                  std::to_string(refs.size()) + " fields",
+                              {self.m_ref});
+        require_constant_members("named_struct_const", refs);
+        for (unsigned i = 0; i < refs.size(); ++i)
+          if (LLVMTypeOf(refs[i]) != LLVMStructGetTypeAtIndex(self.m_ref, i))
+            throw_operand_error("named_struct_const",
+                                "field " + std::to_string(i) +
+                                    " to match the struct type",
+                                {LLVMTypeOf(refs[i]),
+                                 LLVMStructGetTypeAtIndex(self.m_ref, i)});
         return LLVMValueWrapper(
             LLVMConstNamedStruct(self.m_ref, refs.data(), refs.size()),
             self.m_context_token);
@@ -13502,6 +14477,7 @@ Valid when:
       .def("array_const", [](const LLVMTypeWrapper &self,
                                   const nb::bytes &data) {
         self.check_valid();
+        require_data_array(self.m_ref, data.size());
         return LLVMValueWrapper(
             LLVMConstDataArray(self.m_ref, data.c_str(), data.size()),
             self.m_context_token);
@@ -15009,6 +15985,10 @@ Args:
 
 This mutates the function in place.
 
+Instruction, BasicBlock, Use and DbgRecord objects obtained from its module
+before the call can no longer be used and raise LLVMMemoryError; look them up
+again. Functions, globals and arguments stay usable unless a pass erased them.
+
 <sub>C API: LLVMRunPassesOnFunction</sub>)doc")
       // =====================================================================
       // Intrinsic functions
@@ -16134,6 +17114,10 @@ Args:
     target_machine: Optional target machine for target-specific passes
     options: Optional PassBuilderOptions
 
+Instruction, BasicBlock, Use and DbgRecord objects obtained from this module
+before the call can no longer be used and raise LLVMMemoryError; look them up
+again. Functions, globals and arguments stay usable unless a pass erased them.
+
 <sub>C API: LLVMRunPasses</sub>)doc")
       .def("optimize", &LLVMModuleWrapper::optimize, "pipeline"_a,
            "target_machine"_a.none() = nullptr,
@@ -16147,6 +17131,10 @@ Args:
 
 This mutates the module in place.
 
+Instruction, BasicBlock, Use and DbgRecord objects obtained from this module
+before the call can no longer be used and raise LLVMMemoryError; look them up
+again. Functions, globals and arguments stay usable unless a pass erased them.
+
 <sub>C API: LLVMRunPasses</sub>)doc")
       .def("emit_object", &LLVMModuleWrapper::emit_object,
            "target_machine"_a.none() = nullptr,
@@ -16159,6 +17147,9 @@ Args:
 Returns:
     bytes: The generated object file.
 
+Code generation runs passes on the module, so this invalidates existing
+Instruction and BasicBlock objects just like optimize() does.
+
 <sub>C API: LLVMTargetMachineEmitToMemoryBuffer</sub>)doc")
       .def("emit_assembly", &LLVMModuleWrapper::emit_assembly,
            "target_machine"_a.none() = nullptr,
@@ -16170,6 +17161,9 @@ Args:
 
 Returns:
     bytes: The generated assembly.
+
+Code generation runs passes on the module, so this invalidates existing
+Instruction and BasicBlock objects just like optimize() does.
 
 <sub>C API: LLVMTargetMachineEmitToMemoryBuffer</sub>)doc")
       .def("create_dibuilder", &LLVMModuleWrapper::create_dibuilder,
@@ -16454,6 +17448,7 @@ Returns a BuilderManager for use with Python's 'with' statement.
           v.check_valid();
           refs.push_back(v.m_ref);
         }
+        require_constant_members("const_struct", refs);
         return LLVMValueWrapper(
             LLVMConstStructInContext(self.m_ref, refs.data(), refs.size(), packed),
             self.m_token);

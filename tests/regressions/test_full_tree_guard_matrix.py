@@ -270,8 +270,6 @@ def test_manager_state_machine_guards():
 
 
 def test_lifetime_guards_for_remaining_wrappers():
-    escaped = {}
-
     with llvm.create_context() as ctx:
         orphan = ctx.create_basic_block("orphan")
         assert_llvm_assertion(lambda: orphan.function, "no parent function")
@@ -281,10 +279,10 @@ def test_lifetime_guards_for_remaining_wrappers():
     with llvm.create_context() as ctx:
         with ctx.create_module("lifetime") as mod:
             i32 = ctx.types.i32
-            escaped["types"] = ctx.types
-            escaped["attr"] = llvm.Attribute.string(ctx, "k", "v")
-            escaped["comdat"] = mod.add_comdat("C")
-            escaped["named_md"] = mod.named_metadata["llvm.nanobind.named"]
+            escaped_types = ctx.types
+            escaped_attr = llvm.Attribute.string(ctx, "k", "v")
+            escaped_comdat = mod.add_comdat("C")
+            escaped_named_md = mod.named_metadata["llvm.nanobind.named"]
 
             fn_ty = ctx.types.function(i32, [i32], False)
             fn = mod.add_function("f", fn_ty)
@@ -295,20 +293,20 @@ def test_lifetime_guards_for_remaining_wrappers():
 
             uses = fn.get_param(0).uses
             assert len(uses) >= 1
-            escaped["use"] = uses[0]
+            escaped_use = uses[0]
 
             md = ctx.md_node([ctx.md_string("meta")])
             add_inst.metadata["llvm_nanobind.lifetime"] = md
-            escaped["metadata"] = add_inst.metadata
-            assert escaped["metadata"].get("llvm_nanobind.lifetime") == md
+            escaped_metadata = add_inst.metadata
+            assert escaped_metadata.get("llvm_nanobind.lifetime") == md
 
-    assert_memory_error(lambda: escaped["types"].i32, "typefactory used after context")
-    assert_memory_error(lambda: escaped["attr"].string_kind, "attribute used after context")
-    assert_memory_error(lambda: escaped["comdat"].selection_kind, "comdat used after module")
-    assert_memory_error(lambda: len(escaped["named_md"]), "named metadata view used after context")
-    assert_memory_error(lambda: escaped["use"].user, "use used after context")
+    assert_memory_error(lambda: escaped_types.i32, "typefactory used after context")
+    assert_memory_error(lambda: escaped_attr.string_kind, "attribute used after context")
+    assert_memory_error(lambda: escaped_comdat.selection_kind, "comdat used after module")
+    assert_memory_error(lambda: len(escaped_named_md), "named metadata view used after context")
+    assert_memory_error(lambda: escaped_use.user, "use used after context")
     assert_memory_error(
-        lambda: escaped["metadata"].get("llvm_nanobind.lifetime"),
+        lambda: escaped_metadata.get("llvm_nanobind.lifetime"),
         "metadata view used after context",
     )
 

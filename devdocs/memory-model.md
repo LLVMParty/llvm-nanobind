@@ -299,6 +299,75 @@ with llvm.create_context() as ctx:
 
 ---
 
+## Pass Epochs: IR Erased by Optimization
+
+LLVM passes free IR without telling the bindings, and a freed address can be
+reused by a new object. A stored `LLVMValueRef` therefore cannot be validated by
+looking for the same pointer afterwards. Instead, each `ValidityToken` carries a
+`pass_epoch`, which advances on the module and its context whenever passes run:
+
+- `Module.optimize()`, `Module.run_passes()`, `Function.optimize()`
+- `emit_object()`, `emit_assembly()`, `emit_to_file()`,
+  `emit_to_memory_buffer()` (codegen runs IR passes on the module in place)
+
+The epoch advances even if the call fails, since the IR may already be modified.
+
+| Wrapper | After passes ran |
+|---------|------------------|
+| Instruction, BasicBlock, Use, DbgRecord | Raises `LLVMMemoryError`; look it up again |
+| Callsite attributes, metadata view of an instruction, `LocalAsMetadata` | Raises `LLVMMemoryError` |
+| OperandBundle with a non-constant or global argument | Raises `LLVMMemoryError` |
+| Builder | Raises `LLVMMemoryError` until it is repositioned |
+| Constant referring to a global (constant expression, array/struct, block address) | Raises `LLVMMemoryError`; create it again |
+| `as_metadata()` of any of the above, or of a global or argument | Raises `LLVMMemoryError` |
+| Function, global variable, alias, ifunc, argument | Usable if still in the module, otherwise raises `LLVMMemoryError` |
+| Types, other constants (integers, nulls, strings, ...), attributes, other metadata | Not tracked |
+
+```python
+slot = ...                       # an alloca
+mod.optimize("default<O2>")
+slot.name                        # LLVMMemoryError, even if the alloca survived
+fn.entry_block.first_instruction # OK: looked up after the pass
+```
+
+Details worth knowing:
+
+- Expiry is per module: `fn.optimize()` also expires instructions in other
+  functions of the same module, but not in other modules.
+- IR created while detached (e.g. in a `ctx.create_basic_block()` block) has no
+  module token, so it follows the context epoch and expires when passes run on
+  any module in the context.
+- Functions, globals and arguments follow a separate `global_epoch`, which also
+  advances when a global is deleted explicitly or when a module is linked in.
+  They are looked up once per epoch in a set of live globals that is shared by
+  the whole module, without dereferencing the old pointer, so ordinary access
+  does not walk the module. If one was erased and LLVM reused the address
+  for another function or global, the wrapper refers to the new one. That is
+  memory-safe, but may be surprising.
+
+- Constants such as `ptrtoint (ptr @g to i64)` expire even if `@g` survives,
+  because passes free constants that have no users left.
+
+---
+
+## Detached Blocks and Instructions
+
+LLVM-C dereferences the parent of a block or instruction without checking that
+there is one. The bindings check first:
+
+- Raise `LLVMAssertionError`: `BasicBlock.erase_from_parent()`,
+  `remove_from_parent()`, `move_before()`, `move_after()` (both blocks),
+  `split_basic_block()` and `split_basic_block_before()` without a parent
+  function; `Value.erase_from_parent()` and `remove_from_parent()` without a
+  parent block (use `delete_instruction()` for detached instructions).
+- Return `None`: `BasicBlock.prev_block` and `Value.prev_instruction`.
+- `Builder.alloca()`, `load()`, `store()`, `atomic_rmw*()` and
+  `atomic_cmpxchg*()` need the module's data layout, so they raise
+  `LLVMAssertionError` unless the builder is positioned in a block that is
+  attached to a function. Other instructions can be built in a detached block.
+
+---
+
 ## Future Design: Hierarchical Token Model
 
 > **Note:** The following describes the aspirational design for finer-grained lifetime tracking. It is not yet implemented but represents the target architecture.

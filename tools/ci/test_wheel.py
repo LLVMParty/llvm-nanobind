@@ -56,6 +56,8 @@ def make_test_env(llvm_root: Path) -> dict[str, str]:
     env["LLVM_NANOBIND_TEST_INSTALLED"] = "1"
     env["CMAKE_PREFIX_PATH"] = str(llvm_root)
     env["LLVM_ROOT"] = str(llvm_root)
+    # Print a Python traceback when a test crashes.
+    env["PYTHONFAULTHANDLER"] = "1"
 
     path_entries = [str(llvm_root / "bin")]
     if existing_path := env.get("PATH"):

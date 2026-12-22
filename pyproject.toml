@@ -17,7 +17,8 @@ Homepage = "https://github.com/LLVMParty/llvm-nanobind"
 dev = [
     "auto-faulthandler>=1.0.0",
     "coverage>=7.11.3",
-    "lit>=18.1.8",
+    # lit 23 rejects execute_external, which the test configuration relies on.
+    "lit>=18.1.8,<23",
     "nanobind>=2.12.0",
     "pytest",
     "scikit-build-core>=0.11.6",
