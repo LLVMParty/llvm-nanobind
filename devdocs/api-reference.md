@@ -104,6 +104,14 @@ calls should raise `llvm.LLVMAssertionError` (not crash).
   - Prefer semantic accessors over raw operand indexing whenever available.
     Raw operand layout is instruction-specific and can differ from printed IR;
     see `devdocs/operands.md`.
+  - `is_constant_used` (constants only): like `has_uses`, but ignores dead
+    constant users such as an unused `getelementptr (i8, ptr @g, i64 8)`, which
+    LLVM keeps alive in the context.
+- Equality:
+  - `==`/`!=` compare the underlying LLVM object. Comparing with `None` or an
+    unrelated type is `False`, not a `TypeError`.
+  - A `BasicBlock` equals the `Value` that refers to it (for example a branch
+    label operand) and hashes the same.
 - Type predicates:
   - `is_*` predicate properties (function/global/constant/etc.)
 
@@ -115,7 +123,9 @@ calls should raise `llvm.LLVMAssertionError` (not crash).
   - `set_constant`, `is_global_constant`
   - `set_thread_local`, `is_thread_local`
   - `set_externally_initialized`, `is_externally_initialized`
-  - `delete_global`, `delete`
+  - `delete_global`, `delete`: raise `LLVMAssertionError` while the global has
+    live users (`is_constant_used`). Dead constant users are detached first;
+    wrappers for constants referring to a global must be created again.
 - Global value:
   - `global_value_type`, `unnamed_address`
   - `linkage`, `visibility`, `dll_storage_class`
@@ -145,6 +155,11 @@ calls should raise `llvm.LLVMAssertionError` (not crash).
   - `next_instruction`, `prev_instruction`
   - `remove_from_parent`, `erase_from_parent`, `delete_instruction`,
     `instruction_clone`
+  - `erase_from_parent` / `delete_instruction` raise `LLVMAssertionError`
+    while the instruction still has users (an instruction that only uses
+    itself is fine). Replace them first (`replace_all_uses_with`) or erase the
+    users first. Afterwards every wrapper for the instruction raises
+    `LLVMMemoryError`.
 - Branch:
   - `is_conditional`, `condition` require `br`
 - Terminator:
@@ -156,6 +171,12 @@ calls should raise `llvm.LLVMAssertionError` (not crash).
       and `get_successor(1) == get_operand(1).value_as_basic_block()`
 - PHI:
   - `num_incoming`, `get_incoming_value`, `get_incoming_block`, `incoming`
+  - `add_incoming`, `set_incoming_value`
+  - `replace_incoming(pairs)`: removes edges or changes incoming blocks.
+    LLVM-C cannot modify the blocks of a PHI node, so this builds a new PHI node
+    in place of the old one and returns it. The old wrapper (and any other
+    wrapper for the old PHI node) raises `LLVMMemoryError` from then on:
+    `phi = phi.replace_incoming([(v, bb) for v, bb in phi.incoming if bb != dead])`
 - LandingPad:
   - `num_clauses`, `get_clause`, `is_cleanup`, `set_cleanup`, `add_clause`
 - CatchPad/CatchSwitch:
@@ -180,9 +201,15 @@ calls should raise `llvm.LLVMAssertionError` (not crash).
 - Call-like (`call`, `invoke`, `callbr`):
   - `num_operand_bundles`, `get_operand_bundle_at_index`
   - `called_function_type`, `called_value`, `set_called_operand`
+  - `calling_conv` (same name as `Function.calling_conv`; alias of
+    `instruction_call_conv`). Every builder method that calls a `Function`
+    directly (`call`, `call_with_operand_bundles`,
+    `invoke_with_operand_bundles`, `callbr`) starts out with the calling
+    convention of that function, because a mismatch is undefined behaviour
+    that the verifier does not report. Indirect calls start out as `ccc`.
 - Arg operand instructions (`call`, `invoke`, `callbr`, `catchpad`,
   `cleanuppad`):
-  - `num_arg_operands`, `get_arg_operand`
+  - `num_arg_operands`, `get_arg_operand`, `set_arg_operand`
 - Tail call kind (`call`, `invoke`):
   - `tail_call_kind`, `set_tail_call_kind`
 - Callsite attributes use slot accessors:
@@ -289,6 +316,17 @@ This section captures guard preconditions for wrapper classes other than
     - instruction operand is an instruction in this block,
     - not a PHI split point,
     - source block already has a terminator.
+  - `split_basic_block` rebuilds the PHI nodes of successors that refer to
+    the block. Wrappers for those PHI nodes raise `LLVMMemoryError`; look them
+    up again.
+- `erase_from_parent` raises `LLVMAssertionError`, leaving the IR untouched,
+  while the rest of the function still refers to the block:
+  - an instruction of another block branches to it,
+  - a PHI node of another block has an incoming value for it (LLVM does not
+    count that as a use; remove it with `phi.replace_incoming(...)`),
+  - one of its instructions is used outside of the block.
+  Afterwards wrappers for the block and its instructions raise
+  `LLVMMemoryError`.
 
 ### Function (`llvm.Function`)
 
@@ -309,6 +347,11 @@ This section captures guard preconditions for wrapper classes other than
   Prefer `bb.block_address()` when the function can be inferred.
 - Parent navigation:
   - `module`/`context` require function has a parent module.
+- `erase` / `delete` raise `LLVMAssertionError` while anything outside of the
+  function still uses it (calls, initializers, aliases, ...). Uses inside the
+  function and dead constant users (`is_constant_used`) do not count.
+  Afterwards wrappers for the function, its arguments, blocks and instructions
+  raise `LLVMMemoryError`. `erase_from_parent_ifunc` has the same check.
 
 ### Builder (`llvm.Builder`)
 
@@ -318,6 +361,10 @@ This section captures guard preconditions for wrapper classes other than
 - Positioning:
   - `position_before(inst)` requires an instruction attached to a block.
   - `position_at(bb, inst)` requires `inst` to be an instruction in `bb`.
+  - Erasing the instruction or the block of the insertion point leaves the
+    builder without one: it raises `LLVMMemoryError` until it is positioned
+    again. Erasing the instruction a builder was created at is fine as the
+    last step of replacing it.
 - Memory allocation:
   - `alloca(ty, name="")` creates a scalar alloca.
   - `alloca(ty, count, name="")` creates an array alloca.

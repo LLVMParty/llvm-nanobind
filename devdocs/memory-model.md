@@ -100,6 +100,49 @@ except Exception:
 
 This design prevents accidental continuation after memory safety violations.
 
+### LLVMFatalError (LLVM Would Have Aborted)
+**Base:** `LLVMError`
+
+LLVM reports conditions it cannot recover from with `report_fatal_error()`,
+which prints `LLVM ERROR: ...` and aborts the process. The bindings install a
+fatal error handler that raises `LLVMFatalError` instead while passes
+(`Module.optimize()`, `Module.run_passes()`, `Function.optimize()`) or code
+generation (`emit_*`) are running:
+
+- `instcombine` in a pipeline string did not reach a fixpoint. Pipeline strings
+  verify this by default, the `default<O2>` pipelines do not. Use
+  `instcombine<no-verify-fixpoint>` or the function attribute
+  `fn.attributes.add_string("instcombine-no-verify-fixpoint")` to disable it.
+- The `verify` pass found a broken module.
+- The target cannot lower a construct.
+
+```python
+try:
+    mod.optimize("function(instcombine)")
+except llvm.LLVMFatalError as e:
+    print(f"LLVM gave up: {e}")  # The process keeps running
+```
+
+It is an ordinary, catchable error because no memory is corrupted, and the
+module stays usable: it can be inspected, repaired and optimized again. There
+are limits to keep in mind:
+
+- The module may have been partially transformed. Wrappers for instructions,
+  basic blocks and constants referring to globals expire as after any other
+  pass run (see Pass Epochs), so nothing from before the error is used by
+  accident. Look the IR up again and call `verify()` before relying on it.
+- LLVM is built without exception support, so the interrupted call does not run
+  its destructors: the memory it held (pass managers, analyses) is leaked, and
+  `emit_to_file()` leaves an incomplete output file behind. A process that
+  expects many fatal errors should avoid triggering them (e.g.
+  `instcombine<no-verify-fixpoint>`) instead of catching them in a loop.
+- Fatal errors outside these calls (for example on threads owned by LLVM) still
+  abort the process.
+- The implementation throws a C++ exception through LLVM-C frames. MSVC's
+  `/EHsc` assumes `extern "C"` functions never throw, so the module is built
+  with `/EHc-` (see `cmake.toml`). Without it the exception terminates the
+  process.
+
 ### LLVMParseError (Parsing Failures with Diagnostics)
 **Base:** `LLVMError`
 
@@ -152,6 +195,10 @@ void check_valid() const {
 - ✅ `LLVMMemoryError` when accessing objects after context destruction
 - ✅ Module safely handles being garbage collected after context (warning + leak, no crash)
 - ✅ `func.erase()` to delete a function
+- ✅ Erasing instructions, basic blocks, functions and globals that are still
+  in use raises `LLVMAssertionError` instead of leaving dangling operands
+- ✅ `LLVMMemoryError` for every wrapper of explicitly erased IR (see Erase
+  Epochs)
 - ✅ ModuleManager/BuilderManager check context validity before use
 - ✅ `LLVMAssertionError` for type mismatches and invalid parameters
 
@@ -159,7 +206,6 @@ void check_valid() const {
 
 - ❌ Hierarchical token checking (module → function → block → instruction)
 - ❌ `detach()` / `insert_into()` for instructions or basic blocks
-- ❌ `erase()` for basic blocks or instructions
 - ❌ Granular error messages per ancestor level
 - ❌ Module-level token invalidation (only context-level works)
 
@@ -318,7 +364,7 @@ The epoch advances even if the call fails, since the IR may already be modified.
 | Callsite attributes, metadata view of an instruction, `LocalAsMetadata` | Raises `LLVMMemoryError` |
 | OperandBundle with a non-constant or global argument | Raises `LLVMMemoryError` |
 | Builder | Raises `LLVMMemoryError` until it is repositioned |
-| Constant referring to a global (constant expression, array/struct, block address) | Raises `LLVMMemoryError`; create it again |
+| Constant referring to a global (constant expression, array/struct, block address) | Raises `LLVMMemoryError`; create it again. Also expires when `delete_global()` removes dead constant users |
 | `as_metadata()` of any of the above, or of a global or argument | Raises `LLVMMemoryError` |
 | Function, global variable, alias, ifunc, argument | Usable if still in the module, otherwise raises `LLVMMemoryError` |
 | Types, other constants (integers, nulls, strings, ...), attributes, other metadata | Not tracked |
@@ -347,6 +393,78 @@ Details worth knowing:
 
 - Constants such as `ptrtoint (ptr @g to i64)` expire even if `@g` survives,
   because passes free constants that have no users left.
+- Such constants follow a separate `constant_epoch`, which also advances when
+  `delete_global()` deletes a global whose only remaining users are dead
+  constants. LLVM destroys or rewrites those constants, and a wrapper cannot
+  tell which global it refers to without dereferencing it, so all wrappers for
+  constants referring to a global in that module expire.
+
+---
+
+## Erase Epochs: IR Erased Through the Bindings
+
+### Erasing IR that is still in use
+
+LLVM only asserts that an erased value has no users, and release builds have no
+assertions: the users keep an operand that points at freed memory. The bindings
+check first and raise `LLVMAssertionError` without changing the IR:
+
+| Call | Refused while |
+|------|---------------|
+| `inst.erase_from_parent()`, `inst.delete_instruction()` | Another instruction uses it |
+| `bb.erase_from_parent()` | Another block branches to it, a PHI node of another block has an incoming value for it, or one of its instructions is used outside of it |
+| `fn.erase()`, `ifunc.erase_from_parent_ifunc()`, `gv.delete_global()` | Anything outside of it uses it, ignoring dead constants (`is_constant_used`) |
+
+The error names one of the users. PHI nodes need their own check because LLVM
+does not register them as users of their incoming blocks.
+
+Things that are erased along with the value do not count: an instruction that
+uses itself, uses inside the erased block or function, and constants that
+nothing uses. LLVM-C cannot destroy a constant, so dead constant users are
+detached by replacing the global with poison first.
+
+### Wrappers for erased IR
+
+An erase used to invalidate only the wrapper it was called on. Other wrappers
+for the same instruction or block, and wrappers for everything inside an erased
+block or function, kept the freed address. Pass epochs do not help here: an
+erase must not expire the wrappers of unrelated IR.
+
+Instead, the context token keeps a map from every erased instruction or basic
+block address to the `erase_epoch` that started with it, and the wrappers
+(`Value`, `BasicBlock`, `Use`, `Builder`) hold an `EraseEpoch`: the epoch in
+which they were created or last checked.
+
+- Same epoch as the context: nothing was erased since, no lookup.
+- Otherwise the address is looked up. If it was erased after the wrapper's
+  epoch, the wrapper raises `LLVMMemoryError`; if not, the wrapper moves to the
+  current epoch.
+- LLVM reuses freed addresses. A wrapper for a new instruction at an erased
+  address was created in a later epoch than the erase, so it is not affected.
+
+```python
+same = bb.first_instruction
+inst.erase_from_parent()      # inst is bb.first_instruction
+inst.name                     # LLVMMemoryError: Value is null
+same.name                     # LLVMMemoryError: Instruction used after it was erased
+```
+
+What records an erase: `erase_from_parent()` and `delete_instruction()` on
+instructions, `BasicBlock.erase_from_parent()` (block and instructions),
+`Function.erase()` (all blocks and instructions; the function and its
+arguments are covered by `global_epoch`), and the PHI nodes replaced by
+`replace_incoming()` and `split_basic_block()`.
+
+Also covered:
+
+- `Use` objects belong to their user, so they expire when the user is erased.
+- A builder remembers the instruction and block of its insertion point and
+  raises until it is positioned again if either is erased.
+- Erasing a block whose address is taken makes LLVM replace its
+  `blockaddress` constants, which advances `constant_epoch`.
+
+Not covered: debug records (`DbgRecord`) of an erased instruction, and `Use`
+objects of a PHI node that grew with `add_incoming()`.
 
 ---
 
@@ -686,7 +804,9 @@ with llvm.create_context() as ctx:
 |-----------|---------------|-------------------|---------------|
 | Context destroyed | Invalidated | All raise `LLVMMemoryError` | `LLVMMemoryError` |
 | Module disposed | Disposed | Functions still accessible until context destroyed | `LLVMError` |
-| `func.erase()` | Deleted (`m_ref = nullptr`) | Blocks/instructions may be accessible (unsafe) | `LLVMError` |
+| `func.erase()` | Deleted (`m_ref = nullptr`) | Arguments, blocks and instructions raise | `LLVMAssertionError` if still used, then `LLVMMemoryError` |
+| `bb.erase_from_parent()` | Deleted (`m_ref = nullptr`) | Instructions raise | `LLVMAssertionError` if still referenced, then `LLVMMemoryError` |
+| `inst.erase_from_parent()` | Deleted (`m_ref = nullptr`) | Other wrappers for it raise | `LLVMAssertionError` if still used, then `LLVMMemoryError` |
 | Exit `with` block | Disposed | All descendants invalidated | `LLVMError` |
 
 ### Future Behavior (Not Yet Implemented)
