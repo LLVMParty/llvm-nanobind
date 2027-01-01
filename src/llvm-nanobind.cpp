@@ -8,6 +8,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -21,6 +22,7 @@
 #include <llvm-c/Core.h>
 #include <llvm-c/DebugInfo.h>
 #include <llvm-c/Disassembler.h>
+#include <llvm-c/ErrorHandling.h>
 #include <llvm-c/IRReader.h>
 #include <llvm-c/LLJIT.h>
 #include <llvm-c/Linker.h>
@@ -127,6 +129,67 @@ struct LLVMMemoryError : std::runtime_error {
 
 struct LLVMAssertionError : std::runtime_error {
   using std::runtime_error::runtime_error;
+};
+
+// LLVM called report_fatal_error() while passes or code generation were
+// running on behalf of Python (see FatalErrorScope).
+struct LLVMFatalError : LLVMError {
+  using LLVMError::LLVMError;
+};
+
+// =============================================================================
+// Fatal Errors
+// =============================================================================
+// LLVM reports conditions it cannot recover from (a failed instcombine fixpoint
+// check, a broken module in the verify pass, a construct the selected target
+// cannot lower, ...) with report_fatal_error(), which prints the reason and
+// calls abort(). The handler below throws LLVMFatalError instead, but only
+// while a FatalErrorScope is active on the calling thread. Elsewhere (threads
+// owned by LLVM, call sites that do not clean up after an interrupted call) it
+// keeps LLVM's behaviour.
+//
+// LLVM is built without exception support, so unwinding through its frames
+// skips their destructors: whatever the interrupted call had allocated is
+// leaked. That is the price of keeping the interpreter alive.
+//
+// MSVC note: /EHsc assumes that extern "C" functions never throw and drops the
+// unwind information around calls to them, which turns the exception into
+// std::terminate(). The module is therefore compiled with /EHc- (cmake.toml).
+
+static thread_local unsigned t_fatal_error_scope_depth = 0;
+
+struct FatalErrorScope {
+  FatalErrorScope() { ++t_fatal_error_scope_depth; }
+  ~FatalErrorScope() { --t_fatal_error_scope_depth; }
+  FatalErrorScope(const FatalErrorScope &) = delete;
+  FatalErrorScope &operator=(const FatalErrorScope &) = delete;
+};
+
+static void fatal_error_handler(const char *reason) {
+  std::string message = reason ? reason : "unknown error";
+  if (t_fatal_error_scope_depth > 0)
+    throw LLVMFatalError(message);
+  // An installed handler is responsible for reporting the error. LLVM aborts
+  // as soon as this function returns.
+  std::fprintf(stderr, "LLVM ERROR: %s\n", message.c_str());
+  std::fflush(stderr);
+}
+
+static void install_fatal_error_handler() {
+  static bool installed = false;
+  if (installed)
+    return;
+  installed = true;
+  LLVMInstallFatalErrorHandler(fatal_error_handler);
+}
+
+// Runs a function when the enclosing scope ends, including by exception.
+template <typename Fn> struct ScopeExit {
+  Fn m_fn;
+  explicit ScopeExit(Fn fn) : m_fn(std::move(fn)) {}
+  ~ScopeExit() { m_fn(); }
+  ScopeExit(const ScopeExit &) = delete;
+  ScopeExit &operator=(const ScopeExit &) = delete;
 };
 
 static std::string consume_llvm_error(LLVMErrorRef err) {
@@ -375,12 +438,30 @@ struct ValidityToken {
   // Incremented whenever global values may have been freed: by passes, linking
   // or explicit deletion. Unlike pass_epoch, this does not affect instructions.
   std::atomic<uint64_t> global_epoch{0};
+  // Incremented whenever constants referring to a global may have been freed:
+  // by passes, or by deleting a global together with its dead constant users.
+  std::atomic<uint64_t> constant_epoch{0};
   // Global values known to be alive, so that checking many wrappers does not
   // walk the module every time. Never contains a freed global, but may be
   // missing live ones.
   std::unordered_set<LLVMValueRef> live_globals;
 
-  void invalidate() { valid = false; }
+  // Only used by context tokens: the instructions and basic blocks that were
+  // erased through the bindings, with the erase epoch that started when they
+  // were erased. LLVM reuses freed addresses, so an address alone cannot tell
+  // an erased object from a newer one (see EraseEpoch).
+  std::atomic<uint64_t> erase_epoch{0};
+  std::unordered_map<const void *, uint64_t> erased;
+
+  void invalidate() {
+    valid = false;
+    erased.clear();
+  }
+  void note_erased(const void *ref) { erased[ref] = ++erase_epoch; }
+  bool erased_after(const void *ref, uint64_t epoch) const {
+    auto it = erased.find(ref);
+    return it != erased.end() && it->second > epoch;
+  }
   bool is_valid() const { return valid.load(); }
   void globals_changed() {
     ++global_epoch;
@@ -392,6 +473,7 @@ struct ValidityToken {
   }
   void advance_pass_epoch() {
     ++pass_epoch;
+    ++constant_epoch;
     globals_changed();
   }
 };
@@ -927,6 +1009,195 @@ note_global_erased(LLVMValueRef ref,
     context_token->global_erased(ref);
 }
 
+// Record that constants referring to a global were destroyed without running
+// passes. Wrappers for such constants cannot tell which global they refer to
+// without dereferencing it, so all of them expire.
+static void note_global_constants_destroyed(
+    const std::shared_ptr<ValidityToken> &module_token,
+    const std::shared_ptr<ValidityToken> &context_token) {
+  if (module_token)
+    ++module_token->constant_epoch;
+  if (context_token)
+    ++context_token->constant_epoch;
+}
+
+// Mirrors Constant::isConstantUsed(): whether a constant has users other than
+// dead constants (constant expressions, aggregates, ... that are unused
+// themselves). Such constants stay registered in the context after their last
+// real user is gone, so LLVMGetFirstUse() alone cannot tell.
+static LLVMValueRef find_live_user(LLVMValueRef constant,
+                                   LLVMValueRef ignored_function = nullptr);
+
+static bool is_constant_used(LLVMValueRef constant) {
+  return find_live_user(constant) != nullptr;
+}
+
+static LLVMValueRef function_of_instruction(LLVMValueRef inst) {
+  LLVMBasicBlockRef bb = LLVMGetInstructionParent(inst);
+  return bb ? LLVMGetBasicBlockParent(bb) : nullptr;
+}
+
+// A user that keeps a constant alive: anything but a dead constant. Erasing
+// `ignored_function` destroys the function and its instructions, so they do
+// not count.
+static LLVMValueRef find_live_user(LLVMValueRef constant,
+                                   LLVMValueRef ignored_function) {
+  std::vector<LLVMValueRef> worklist{constant};
+  std::unordered_set<LLVMValueRef> visited{constant};
+  while (!worklist.empty()) {
+    LLVMValueRef value = worklist.back();
+    worklist.pop_back();
+    for (LLVMUseRef use = LLVMGetFirstUse(value); use;
+         use = LLVMGetNextUse(use)) {
+      LLVMValueRef user = LLVMGetUser(use);
+      if (ignored_function &&
+          (user == ignored_function ||
+           (LLVMIsAInstruction(user) &&
+            function_of_instruction(user) == ignored_function)))
+        continue;
+      if (!LLVMIsConstant(user) || LLVMIsAGlobalValue(user))
+        return user;
+      if (visited.insert(user).second)
+        worklist.push_back(user);
+    }
+  }
+  return nullptr;
+}
+
+static std::string value_name(LLVMValueRef value) {
+  size_t len = 0;
+  const char *name = LLVMGetValueName2(value, &len);
+  return std::string(name ? name : "", len);
+}
+
+// One line of IR for error messages, e.g. "%y = add i32 %x, 1".
+static std::string value_summary(LLVMValueRef value) {
+  if (LLVMIsAGlobalValue(value))
+    return "@" + value_name(value);
+  char *str = LLVMPrintValueToString(value);
+  std::string text = trim_copy(str ? str : "");
+  LLVMDisposeMessage(str);
+  size_t newline = text.find('\n');
+  if (newline != std::string::npos)
+    text.resize(newline);
+  if (text.size() > 120)
+    text = text.substr(0, 117) + "...";
+  return text;
+}
+
+// A user for error messages, with the place to find it.
+static std::string user_summary(LLVMValueRef user) {
+  std::string text = "'" + value_summary(user) + "'";
+  if (!LLVMIsAInstruction(user))
+    return text;
+  LLVMBasicBlockRef bb = LLVMGetInstructionParent(user);
+  LLVMValueRef fn = bb ? LLVMGetBasicBlockParent(bb) : nullptr;
+  if (fn)
+    text += " in function '" + value_name(fn) + "'";
+  return text;
+}
+
+// =============================================================================
+// Erase Epochs (detecting IR erased through the bindings)
+// =============================================================================
+// Erasing an instruction or a basic block only tells the wrapper it was called
+// on. Every other wrapper for it, and for everything erased along with it,
+// still holds the freed address. The context therefore records each erased
+// address, and wrappers compare that record with the epoch in which they were
+// created or last checked.
+
+static void note_ir_erased(const std::shared_ptr<ValidityToken> &context_token,
+                           const void *ref) {
+  if (context_token && ref)
+    context_token->note_erased(ref);
+}
+
+static void
+note_instruction_erased(const std::shared_ptr<ValidityToken> &context_token,
+                        LLVMValueRef inst) {
+  note_ir_erased(context_token, inst);
+}
+
+// Also covers the instructions of the block.
+static void
+note_basic_block_erased(const std::shared_ptr<ValidityToken> &context_token,
+                        LLVMBasicBlockRef bb) {
+  for (LLVMValueRef inst = LLVMGetFirstInstruction(bb); inst;
+       inst = LLVMGetNextInstruction(inst))
+    note_ir_erased(context_token, inst);
+  note_ir_erased(context_token, bb);
+  note_ir_erased(context_token, LLVMBasicBlockAsValue(bb));
+}
+
+// Calling a function with another calling convention than its own is undefined
+// behaviour that the verifier does not report, so direct calls start out with
+// the calling convention of their callee. LLVM itself always starts with ccc.
+static LLVMValueRef with_callee_calling_conv(LLVMValueRef call,
+                                             LLVMValueRef callee) {
+  if (LLVMIsAFunction(callee))
+    LLVMSetInstructionCallConv(call, LLVMGetFunctionCallConv(callee));
+  return call;
+}
+
+// LLVM only asserts that an erased global value is unused. Without this check
+// the remaining users would be left with an operand pointing at freed memory.
+// Dead constants do not count: the C++ API would call
+// removeDeadConstantUsers(). LLVM-C cannot destroy a constant, but replacing
+// the global makes LLVM rewrite or destroy every constant that refers to it.
+static void
+prepare_global_erase(const char *api_name, const char *what,
+                     LLVMValueRef global,
+                     const std::shared_ptr<ValidityToken> &module_token,
+                     const std::shared_ptr<ValidityToken> &context_token,
+                     bool ignore_own_body = false) {
+  if (!LLVMGetFirstUse(global))
+    return;
+  if (LLVMValueRef user =
+          find_live_user(global, ignore_own_body ? global : nullptr))
+    throw LLVMAssertionError(
+        std::string(api_name) + ": " + what + " '" + value_name(global) +
+        "' still has users, e.g. " + user_summary(user) +
+        " (constants that are unused themselves do not count, see "
+        "is_constant_used). Replace them first, e.g. with "
+        "replace_all_uses_with");
+  bool has_constant_user = false;
+  for (LLVMUseRef use = LLVMGetFirstUse(global); use;
+       use = LLVMGetNextUse(use))
+    if (!LLVMIsAInstruction(LLVMGetUser(use)))
+      has_constant_user = true;
+  LLVMReplaceAllUsesWith(global, LLVMGetPoison(LLVMTypeOf(global)));
+  if (has_constant_user)
+    note_global_constants_destroyed(module_token, context_token);
+}
+
+struct EraseEpoch {
+  std::shared_ptr<ValidityToken> m_context_token;
+  mutable uint64_t m_epoch = 0;
+
+  EraseEpoch() = default;
+  explicit EraseEpoch(std::shared_ptr<ValidityToken> context_token)
+      : m_context_token(std::move(context_token)) {
+    if (m_context_token)
+      m_epoch = m_context_token->erase_epoch.load();
+  }
+
+  // Must be called before dereferencing any of the refs.
+  void check(std::initializer_list<const void *> refs, const char *what) const {
+    if (!m_context_token)
+      return;
+    uint64_t current = m_context_token->erase_epoch.load();
+    if (current == m_epoch)
+      return;
+    for (const void *ref : refs)
+      if (ref && m_context_token->erased_after(ref, m_epoch))
+        throw LLVMMemoryError(
+            std::string(what) +
+            " used after it was erased from the IR (directly, or together "
+            "with the basic block or function that contained it)");
+    m_epoch = current;
+  }
+};
+
 // Snapshot of the pass epoch (or another counter) at wrapper creation. IR without a known module
 // (e.g. detached blocks) could be attached to any module later on, so it
 // conservatively follows the epoch of the whole context.
@@ -1008,6 +1279,7 @@ struct PassTrackedValue {
 
   Kind m_kind = Kind::Untracked;
   mutable PassEpoch m_epoch;
+  EraseEpoch m_erase_epoch; // Only set for instructions and basic blocks
   LLVMModuleRef m_module_ref = nullptr;
   LLVMValueRef m_parent_function = nullptr; // Only set for arguments
 
@@ -1032,7 +1304,7 @@ struct PassTrackedValue {
       if (LLVMValueRef global = find_global_in_constant(ref)) {
         m_kind = Kind::GlobalConstant;
         m_epoch = PassEpoch(module_token_for_module(LLVMGetGlobalParent(global)),
-                            context_token);
+                            context_token, &ValidityToken::constant_epoch);
         return;
       }
     }
@@ -1041,25 +1313,32 @@ struct PassTrackedValue {
                           &ValidityToken::global_epoch);
     else if (m_kind != Kind::Untracked)
       m_epoch = PassEpoch(module_token, context_token);
+    if (m_kind == Kind::Instruction || m_kind == Kind::BasicBlock)
+      m_erase_epoch = EraseEpoch(context_token);
   }
 
   // Must be called after checking the module/context tokens and before
   // dereferencing ref.
   void check(LLVMValueRef ref) const {
+    if (m_kind == Kind::Instruction || m_kind == Kind::BasicBlock) {
+      const char *what =
+          m_kind == Kind::Instruction ? "Instruction" : "BasicBlock";
+      m_epoch.check(what);
+      m_erase_epoch.check({ref}, what);
+      return;
+    }
     if (m_kind == Kind::Untracked || m_epoch.is_current())
       return;
     switch (m_kind) {
     case Kind::Untracked:
-      return;
     case Kind::Instruction:
-      m_epoch.check("Instruction");
-      return;
     case Kind::BasicBlock:
-      m_epoch.check("BasicBlock");
       return;
     case Kind::GlobalConstant:
-      m_epoch.check("Constant referring to a global");
-      return;
+      throw LLVMMemoryError(
+          "Constant referring to a global used after passes ran on its module "
+          "(optimize, run_passes or emit_*) or a global was deleted, which may "
+          "have erased it. Create it again");
     case Kind::Argument:
       if (!is_live_argument(ref))
         throw LLVMMemoryError("Function argument used after its function was "
@@ -2139,18 +2418,21 @@ struct LLVMNamedMDNodeWrapper {
 
 struct LLVMUseWrapper {
   LLVMUseRef m_ref = nullptr;
+  LLVMValueRef m_user = nullptr; // Owns the use: erasing it frees the use
   std::shared_ptr<ValidityToken> m_context_token;
   std::shared_ptr<ValidityToken> m_module_token;
   PassEpoch m_pass_epoch;
+  EraseEpoch m_erase_epoch;
 
   LLVMUseWrapper() = default;
   LLVMUseWrapper(LLVMUseRef ref, std::shared_ptr<ValidityToken> context_token,
                  std::shared_ptr<ValidityToken> module_token = nullptr)
-      : m_ref(ref), m_context_token(std::move(context_token)),
+      : m_ref(ref), m_user(ref ? LLVMGetUser(ref) : nullptr),
+        m_context_token(std::move(context_token)),
         m_module_token(module_token ? std::move(module_token)
-                                    : module_token_for_value(
-                                          ref ? LLVMGetUser(ref) : nullptr)),
-        m_pass_epoch(m_module_token, m_context_token) {}
+                                    : module_token_for_value(m_user)),
+        m_pass_epoch(m_module_token, m_context_token),
+        m_erase_epoch(m_context_token) {}
 
   void check_valid() const {
     if (!m_ref)
@@ -2160,6 +2442,7 @@ struct LLVMUseWrapper {
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("Use used after module was disposed");
     m_pass_epoch.check("Use");
+    m_erase_epoch.check({m_user}, "Use");
   }
 
   // get_user, get_used_value, and get_operand_index are implemented after
@@ -2747,6 +3030,8 @@ struct LLVMValueWrapper {
     check_valid();
     require_global_ifunc("erase_from_parent_ifunc");
     if (LLVMGetGlobalParent(m_ref)) {
+      prepare_global_erase("erase_from_parent_ifunc", "ifunc", m_ref,
+                           m_module_token, m_context_token);
       LLVMEraseGlobalIFunc(m_ref);
       note_global_erased(m_ref, m_module_token, m_context_token);
     } else {
@@ -2988,6 +3273,15 @@ struct LLVMValueWrapper {
   bool has_uses() const {
     check_valid();
     return LLVMGetFirstUse(m_ref) != nullptr;
+  }
+
+  // Check if a constant has users other than dead constants.
+  bool is_constant_used() const {
+    check_valid();
+    if (!LLVMIsConstant(m_ref))
+      throw LLVMAssertionError("is_constant_used requires a constant (use "
+                               "has_uses for instructions and arguments)");
+    return ::is_constant_used(m_ref);
   }
 
   /// Set the operand at the given index.
@@ -3381,6 +3675,29 @@ struct LLVMValueWrapper {
     return LLVMValueWrapper(incoming, m_context_token);
   }
 
+  void set_incoming_value(unsigned index, const LLVMValueWrapper &val) {
+    check_valid();
+    require_phi_instruction("set_incoming_value");
+    val.check_valid();
+    if (m_context_token != val.m_context_token)
+      throw LLVMAssertionError(
+          "set_incoming_value requires a value from the same context");
+    unsigned count = LLVMCountIncoming(m_ref);
+    if (index >= count) {
+      throw LLVMAssertionError(
+          "set_incoming_value: incoming value index " + std::to_string(index) +
+          " out of range (num_incoming=" + std::to_string(count) + ")");
+    }
+    if (LLVMTypeOf(val.m_ref) != LLVMTypeOf(m_ref)) {
+      throw LLVMAssertionError(
+          "set_incoming_value: PHI incoming value type mismatch (expected " +
+          type_string(LLVMTypeOf(m_ref)) + ", got " +
+          type_string(LLVMTypeOf(val.m_ref)) + ")");
+    }
+    // The operands of a PHI node are its incoming values.
+    LLVMSetOperand(m_ref, index, val.m_ref);
+  }
+
   // Forward declaration - defined after LLVMBasicBlockWrapper
   LLVMBasicBlockWrapper get_incoming_block(unsigned index) const;
 
@@ -3670,6 +3987,26 @@ struct LLVMValueWrapper {
     LLVMSetInstructionCallConv(m_ref, cc);
   }
 
+  // Calling convention of a function or of a call-like instruction, under the
+  // same name as Function.calling_conv.
+  LLVMCallConv get_calling_conv() const {
+    check_valid();
+    if (LLVMIsAFunction(m_ref))
+      return static_cast<LLVMCallConv>(LLVMGetFunctionCallConv(m_ref));
+    require_call_like_instruction("calling_conv");
+    return static_cast<LLVMCallConv>(LLVMGetInstructionCallConv(m_ref));
+  }
+
+  void set_calling_conv(LLVMCallConv cc) {
+    check_valid();
+    if (LLVMIsAFunction(m_ref)) {
+      LLVMSetFunctionCallConv(m_ref, cc);
+      return;
+    }
+    require_call_like_instruction("calling_conv");
+    LLVMSetInstructionCallConv(m_ref, cc);
+  }
+
   void set_called_operand(const LLVMValueWrapper &val) {
     check_valid();
     require_call_like_instruction("called_value");
@@ -3888,6 +4225,52 @@ struct LLVMValueWrapper {
                                std::to_string(index) + " is null");
     }
     return LLVMValueWrapper(arg, m_context_token);
+  }
+
+  // Set arg operand for call-like and funclet pad instructions.
+  void set_arg_operand(unsigned index, const LLVMValueWrapper &val) {
+    check_valid();
+    require_arg_operands_instruction("set_arg_operand");
+    val.check_valid();
+    if (m_context_token != val.m_context_token)
+      throw LLVMAssertionError(
+          "set_arg_operand requires a value from the same context");
+    unsigned count = LLVMGetNumArgOperands(m_ref);
+    if (index >= count) {
+      throw LLVMAssertionError("set_arg_operand: arg operand index " +
+                               std::to_string(index) +
+                               " out of range (num_arg_operands=" +
+                               std::to_string(count) + ")");
+    }
+
+    LLVMTypeRef val_ty = LLVMTypeOf(val.m_ref);
+    switch (LLVMGetTypeKind(val_ty)) {
+    case LLVMVoidTypeKind:
+    case LLVMLabelTypeKind:
+    case LLVMFunctionTypeKind:
+      throw_operand_error("set_arg_operand", "a first-class value", {val_ty});
+    default:
+      break;
+    }
+
+    LLVMOpcode op = LLVMGetInstructionOpcode(m_ref);
+    if (op == LLVMCatchPad || op == LLVMCleanupPad) {
+      LLVMSetArgOperand(m_ref, index, val.m_ref);
+      return;
+    }
+
+    // Variadic arguments may have any type, the others are fixed by the
+    // function type of the call.
+    LLVMTypeRef func_ty = LLVMGetCalledFunctionType(m_ref);
+    std::vector<LLVMTypeRef> params(LLVMCountParamTypes(func_ty));
+    LLVMGetParamTypes(func_ty, params.data());
+    if (index < params.size() && val_ty != params[index])
+      throw_operand_error("set_arg_operand",
+                          "argument " + std::to_string(index) +
+                              " to have type " + type_string(params[index]),
+                          {val_ty});
+    // Arguments are the first operands of a call-like instruction.
+    LLVMSetOperand(m_ref, index, val.m_ref);
   }
 
   void require_parent_block(const char *api_name) const {
@@ -4154,10 +4537,34 @@ struct LLVMValueWrapper {
   void replace_md_node_operand_with(unsigned index,
                                     const LLVMMetadataWrapper &replacement);
 
+  // LLVM only asserts that an erased instruction is unused. Without this check
+  // the remaining users would be left with an operand pointing at freed
+  // memory.
+  void prepare_instruction_erase(const char *api_name) const {
+    bool uses_itself = false;
+    for (LLVMUseRef use = LLVMGetFirstUse(m_ref); use;
+         use = LLVMGetNextUse(use)) {
+      LLVMValueRef user = LLVMGetUser(use);
+      if (user == m_ref) {
+        uses_itself = true;
+        continue;
+      }
+      throw LLVMAssertionError(
+          std::string(api_name) + ": instruction '" + value_summary(m_ref) +
+          "' still has users, e.g. " + user_summary(user) +
+          ". Replace them first, e.g. with replace_all_uses_with, or erase "
+          "the users first");
+    }
+    // Only possible for PHI nodes and in unreachable code.
+    if (uses_itself)
+      LLVMReplaceAllUsesWith(m_ref, LLVMGetPoison(LLVMTypeOf(m_ref)));
+  }
+
   // Delete an instruction from its parent basic block
   void delete_instruction() {
     check_valid();
     require_instruction_value("delete_instruction");
+    prepare_instruction_erase("delete_instruction");
     // LLVMDeleteInstruction can be fragile for parented instructions on some
     // builds. Prefer erase-from-parent when attached to a block.
     LLVMBasicBlockRef parent = LLVMGetInstructionParent(m_ref);
@@ -4166,6 +4573,7 @@ struct LLVMValueWrapper {
     } else {
       LLVMDeleteInstruction(m_ref);
     }
+    note_instruction_erased(m_context_token, m_ref);
     m_ref = nullptr; // Invalidate after deletion
   }
 
@@ -4176,7 +4584,9 @@ struct LLVMValueWrapper {
     check_valid();
     require_instruction_value("erase_from_parent");
     require_parent_block("erase_from_parent");
+    prepare_instruction_erase("erase_from_parent");
     LLVMInstructionEraseFromParent(m_ref);
+    note_instruction_erased(m_context_token, m_ref);
     m_ref = nullptr;
   }
 
@@ -4306,6 +4716,7 @@ struct LLVMBasicBlockWrapper {
   std::shared_ptr<ValidityToken> m_context_token;
   std::shared_ptr<ValidityToken> m_module_token;
   PassEpoch m_pass_epoch;
+  EraseEpoch m_erase_epoch;
 
   LLVMBasicBlockWrapper() = default;
   LLVMBasicBlockWrapper(
@@ -4314,7 +4725,8 @@ struct LLVMBasicBlockWrapper {
       : m_ref(ref), m_context_token(std::move(context_token)),
         m_module_token(module_token ? std::move(module_token)
                                     : module_token_for_basic_block(ref)),
-        m_pass_epoch(m_module_token, m_context_token) {}
+        m_pass_epoch(m_module_token, m_context_token),
+        m_erase_epoch(m_context_token) {}
 
   bool operator==(const LLVMBasicBlockWrapper &other) const {
     return m_ref == other.m_ref;
@@ -4331,6 +4743,7 @@ struct LLVMBasicBlockWrapper {
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("BasicBlock used after module was disposed");
     m_pass_epoch.check("BasicBlock");
+    m_erase_epoch.check({m_ref}, "BasicBlock");
   }
 
   void require_parent_function(const char *api_name) const {
@@ -4628,6 +5041,7 @@ struct LLVMBasicBlockWrapper {
           // Replace all uses and erase old PHI
           LLVMReplaceAllUsesWith(phi, new_phi);
           LLVMInstructionEraseFromParent(phi);
+          note_instruction_erased(m_context_token, phi);
 
           LLVMDisposeBuilder(phi_builder);
         }
@@ -4739,10 +5153,68 @@ struct LLVMBasicBlockWrapper {
     LLVMRemoveBasicBlockFromParent(m_ref);
   }
 
+  // LLVM only asserts that an erased basic block and its instructions are
+  // unused, and PHI nodes refer to their incoming blocks without being users
+  // at all. Without these checks the rest of the function would be left
+  // pointing at freed memory.
   void erase_from_parent() {
     check_valid();
     require_parent_function("erase_from_parent");
+    LLVMValueRef fn = LLVMGetBasicBlockParent(m_ref);
+    const std::string prefix =
+        "erase_from_parent: basic block '" + get_name() + "' ";
+
+    // Block addresses are replaced by LLVM itself.
+    bool address_taken = false;
+    for (LLVMUseRef use = LLVMGetFirstUse(LLVMBasicBlockAsValue(m_ref)); use;
+         use = LLVMGetNextUse(use)) {
+      LLVMValueRef user = LLVMGetUser(use);
+      if (!LLVMIsAInstruction(user))
+        address_taken = true;
+      else if (LLVMGetInstructionParent(user) != m_ref)
+        throw LLVMAssertionError(
+            prefix + "is still referenced by " + user_summary(user) +
+            ". Remove or redirect that reference first");
+    }
+
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb;
+         bb = LLVMGetNextBasicBlock(bb)) {
+      if (bb == m_ref)
+        continue;
+      for (LLVMValueRef phi = LLVMGetFirstInstruction(bb);
+           phi && LLVMGetInstructionOpcode(phi) == LLVMPHI;
+           phi = LLVMGetNextInstruction(phi)) {
+        unsigned count = LLVMCountIncoming(phi);
+        for (unsigned i = 0; i < count; ++i)
+          if (LLVMGetIncomingBlock(phi, i) == m_ref)
+            throw LLVMAssertionError(
+                prefix + "still provides an incoming value of PHI node " +
+                user_summary(phi) +
+                ". Remove it first, e.g. with replace_incoming");
+      }
+    }
+
+    for (LLVMValueRef inst = LLVMGetFirstInstruction(m_ref); inst;
+         inst = LLVMGetNextInstruction(inst)) {
+      for (LLVMUseRef use = LLVMGetFirstUse(inst); use;
+           use = LLVMGetNextUse(use)) {
+        LLVMValueRef user = LLVMGetUser(use);
+        if (LLVMIsAInstruction(user) &&
+            LLVMGetInstructionParent(user) == m_ref)
+          continue;
+        throw LLVMAssertionError(
+            prefix + "contains '" + value_summary(inst) +
+            "', which still has users outside of the block, e.g. " +
+            user_summary(user) +
+            ". Replace them first, e.g. with replace_all_uses_with");
+      }
+    }
+
+    auto module_token = module_token_for_module(LLVMGetGlobalParent(fn));
+    note_basic_block_erased(m_context_token, m_ref);
     LLVMDeleteBasicBlock(m_ref);
+    if (address_taken)
+      note_global_constants_destroyed(module_token, m_context_token);
     m_ref = nullptr;
   }
 
@@ -4941,7 +5413,22 @@ struct LLVMFunctionWrapper : LLVMValueWrapper {
 
   void erase() {
     check_valid();
+    // Calls and other uses inside the function are erased along with it.
+    prepare_global_erase("erase", "function", m_ref, m_module_token,
+                         m_context_token, true);
+    // Block addresses are replaced by LLVM itself.
+    bool address_taken = false;
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(m_ref); bb;
+         bb = LLVMGetNextBasicBlock(bb)) {
+      for (LLVMUseRef use = LLVMGetFirstUse(LLVMBasicBlockAsValue(bb)); use;
+           use = LLVMGetNextUse(use))
+        if (!LLVMIsAInstruction(LLVMGetUser(use)))
+          address_taken = true;
+      note_basic_block_erased(m_context_token, bb);
+    }
     LLVMDeleteFunction(m_ref);
+    if (address_taken)
+      note_global_constants_destroyed(m_module_token, m_context_token);
     note_global_erased(m_ref, m_module_token, m_context_token);
     m_ref = nullptr;
   }
@@ -5326,7 +5813,11 @@ struct LLVMAttributeAccessorWrapper {
 
   void add(const std::string &name, uint64_t value = 0) {
     LLVMContextRef ctx = context_ref("AttributeAccessor.add");
-    unsigned kind_id = require_enum_attribute_kind(name);
+    unsigned kind_id = lookup_enum_attribute_kind(name);
+    if (kind_id == 0)
+      throw LLVMAssertionError("Unknown enum attribute kind: " + name +
+                               " (for a string attribute use add_string(\"" +
+                               name + "\"))");
     LLVMAttributeRef attr = LLVMCreateEnumAttribute(ctx, kind_id, value);
     LLVMAttributeWrapper wrapped(attr, m_context_token);
     add(wrapped);
@@ -5765,6 +6256,17 @@ struct LLVMBuilderWrapper : NoMoveCopy {
   std::shared_ptr<ValidityToken> m_module_token;
   std::shared_ptr<ValidityToken> m_token;
   PassEpoch m_position_epoch; // Validity of the insertion point
+  // Erasing the instruction or the block of the insertion point would leave
+  // LLVM inserting into freed memory.
+  LLVMBasicBlockRef m_position_block = nullptr;
+  LLVMValueRef m_position_inst = nullptr; // nullptr at the end of the block
+  EraseEpoch m_position_erase_epoch;
+
+  void track_position(LLVMBasicBlockRef bb, LLVMValueRef inst) {
+    m_position_block = bb;
+    m_position_inst = inst;
+    m_position_erase_epoch = EraseEpoch(m_context_token);
+  }
 
   // Constructor with basic block (position at end)
   LLVMBuilderWrapper(LLVMContextRef ctx,
@@ -5777,6 +6279,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
         m_position_epoch(m_module_token, m_context_token) {
     m_ref = LLVMCreateBuilderInContext(ctx);
     LLVMPositionBuilderAtEnd(m_ref, bb);
+    track_position(bb, nullptr);
   }
 
   // Constructor with instruction (position before/after debug records)
@@ -5801,6 +6304,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       // Position before instruction but after debug records
       LLVMPositionBuilderBefore(m_ref, inst);
     }
+    track_position(LLVMGetInstructionParent(inst), inst);
   }
 
   ~LLVMBuilderWrapper() {
@@ -5827,6 +6331,8 @@ struct LLVMBuilderWrapper : NoMoveCopy {
   void check_valid() const {
     check_alive();
     m_position_epoch.check("Builder insertion point");
+    m_position_erase_epoch.check({m_position_inst, m_position_block},
+                                 "Builder insertion point");
   }
 
   void dispose() {
@@ -5859,6 +6365,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       LLVMPositionBuilderAtEnd(m_ref, bb.m_ref);
     }
     m_position_epoch = bb.m_pass_epoch;
+    track_position(bb.m_ref, nullptr);
   }
 
   void position_before(const LLVMValueWrapper &inst, bool before_dbg) {
@@ -5875,6 +6382,7 @@ struct LLVMBuilderWrapper : NoMoveCopy {
       LLVMPositionBuilderBefore(m_ref, inst.m_ref);
     }
     m_position_epoch = inst.m_pass_tracking.m_epoch;
+    track_position(LLVMGetInstructionParent(inst.m_ref), inst.m_ref);
   }
 
   std::optional<LLVMBasicBlockWrapper> insert_block() const {
@@ -5918,12 +6426,14 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     }
     LLVMPositionBuilder(m_ref, bb.m_ref, inst.m_ref);
     m_position_epoch = bb.m_pass_epoch;
+    track_position(bb.m_ref, inst.m_ref);
   }
 
   void clear_insertion_position() {
     check_alive();
     LLVMClearInsertionPosition(m_ref);
     m_position_epoch = PassEpoch(); // No position left to invalidate
+    track_position(nullptr, nullptr);
   }
 
   // Arithmetic operations
@@ -6741,8 +7251,11 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     }
     require_call_operands("call", func_ty.m_ref, func.m_ref, arg_refs, name);
     return LLVMValueWrapper(
-        LLVMBuildCall2(m_ref, func_ty.m_ref, func.m_ref, arg_refs.data(),
-                       static_cast<unsigned>(arg_refs.size()), name.c_str()),
+        with_callee_calling_conv(
+            LLVMBuildCall2(m_ref, func_ty.m_ref, func.m_ref, arg_refs.data(),
+                           static_cast<unsigned>(arg_refs.size()),
+                           name.c_str()),
+            func.m_ref),
         m_context_token);
   }
 
@@ -6767,8 +7280,11 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     }
     require_call_operands("call", func_ty, func.m_ref, arg_refs, name);
     return LLVMValueWrapper(
-        LLVMBuildCall2(m_ref, func_ty, func.m_ref, arg_refs.data(),
-                       static_cast<unsigned>(arg_refs.size()), name.c_str()),
+        with_callee_calling_conv(
+            LLVMBuildCall2(m_ref, func_ty, func.m_ref, arg_refs.data(),
+                           static_cast<unsigned>(arg_refs.size()),
+                           name.c_str()),
+            func.m_ref),
         m_context_token);
   }
 
@@ -6880,11 +7396,14 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     require_call_operands("invoke_with_operand_bundles", fn_ty.m_ref, fn.m_ref,
                           arg_refs, name);
     return LLVMValueWrapper(
-        LLVMBuildInvokeWithOperandBundles(
-            m_ref, fn_ty.m_ref, fn.m_ref, arg_refs.data(),
-            static_cast<unsigned>(arg_refs.size()), then_bb.m_ref,
-            catch_bb.m_ref, const_cast<LLVMOperandBundleRef *>(bundles.data()),
-            static_cast<unsigned>(bundles.size()), name.c_str()),
+        with_callee_calling_conv(
+            LLVMBuildInvokeWithOperandBundles(
+                m_ref, fn_ty.m_ref, fn.m_ref, arg_refs.data(),
+                static_cast<unsigned>(arg_refs.size()), then_bb.m_ref,
+                catch_bb.m_ref,
+                const_cast<LLVMOperandBundleRef *>(bundles.data()),
+                static_cast<unsigned>(bundles.size()), name.c_str()),
+            fn.m_ref),
         m_context_token);
   }
 
@@ -6909,11 +7428,13 @@ struct LLVMBuilderWrapper : NoMoveCopy {
     require_call_operands("call_with_operand_bundles", fn_ty.m_ref, fn.m_ref,
                           arg_refs, name);
     return LLVMValueWrapper(
-        LLVMBuildCallWithOperandBundles(
-            m_ref, fn_ty.m_ref, fn.m_ref, arg_refs.data(),
-            static_cast<unsigned>(arg_refs.size()),
-            const_cast<LLVMOperandBundleRef *>(bundles.data()),
-            static_cast<unsigned>(bundles.size()), name.c_str()),
+        with_callee_calling_conv(
+            LLVMBuildCallWithOperandBundles(
+                m_ref, fn_ty.m_ref, fn.m_ref, arg_refs.data(),
+                static_cast<unsigned>(arg_refs.size()),
+                const_cast<LLVMOperandBundleRef *>(bundles.data()),
+                static_cast<unsigned>(bundles.size()), name.c_str()),
+            fn.m_ref),
         m_context_token);
   }
 
@@ -6946,12 +7467,16 @@ struct LLVMBuilderWrapper : NoMoveCopy {
 
     require_call_operands("callbr", fn_ty.m_ref, fn.m_ref, arg_refs, name);
     return LLVMValueWrapper(
-        LLVMBuildCallBr(m_ref, fn_ty.m_ref, fn.m_ref, default_dest.m_ref,
-                        dest_refs.data(),
-                        static_cast<unsigned>(dest_refs.size()),
-                        arg_refs.data(), static_cast<unsigned>(arg_refs.size()),
-                        const_cast<LLVMOperandBundleRef *>(bundles.data()),
-                        static_cast<unsigned>(bundles.size()), name.c_str()),
+        with_callee_calling_conv(
+            LLVMBuildCallBr(m_ref, fn_ty.m_ref, fn.m_ref, default_dest.m_ref,
+                            dest_refs.data(),
+                            static_cast<unsigned>(dest_refs.size()),
+                            arg_refs.data(),
+                            static_cast<unsigned>(arg_refs.size()),
+                            const_cast<LLVMOperandBundleRef *>(bundles.data()),
+                            static_cast<unsigned>(bundles.size()),
+                            name.c_str()),
+            fn.m_ref),
         m_context_token);
   }
 
@@ -8560,6 +9085,7 @@ struct LLVMBuilderManager : NoMoveCopy {
   std::optional<LLVMValueRef> m_initial_inst;
   bool m_before_dbg = true; // Only used with m_initial_inst
   PassEpoch m_position_epoch;
+  EraseEpoch m_position_erase_epoch;
 
   explicit LLVMBuilderManager(LLVMContextWrapper *context)
       : m_context(context),
@@ -8570,6 +9096,7 @@ struct LLVMBuilderManager : NoMoveCopy {
     m_initial_bb = bb;
     m_module_token = std::move(module_token);
     m_position_epoch = PassEpoch(m_module_token, m_context_token);
+    m_position_erase_epoch = EraseEpoch(m_context_token);
   }
 
   void set_position(LLVMValueRef inst, bool before_dbg,
@@ -8578,6 +9105,7 @@ struct LLVMBuilderManager : NoMoveCopy {
     m_before_dbg = before_dbg;
     m_module_token = std::move(module_token);
     m_position_epoch = PassEpoch(m_module_token, m_context_token);
+    m_position_erase_epoch = EraseEpoch(m_context_token);
   }
 
   LLVMBuilderWrapper &enter() {
@@ -8593,6 +9121,10 @@ struct LLVMBuilderManager : NoMoveCopy {
     if (m_module_token && !m_module_token->is_valid())
       throw LLVMMemoryError("Builder's module has been disposed");
     m_position_epoch.check("Builder insertion point");
+    m_position_erase_epoch.check(
+        {m_initial_bb ? static_cast<const void *>(*m_initial_bb) : nullptr,
+         m_initial_inst ? static_cast<const void *>(*m_initial_inst) : nullptr},
+        "Builder insertion point");
     m_context->check_valid();
 
     // Create builder with position
@@ -8839,9 +9371,8 @@ LLVMModuleManager *LLVMContextWrapper::parse_ir(const std::string &source,
   auto failed = LLVMParseIRInContext(m_ref, buf, &mod_ref, &error_msg);
 
   if (failed) {
-    // On failure, dispose buffer ourselves
-    LLVMDisposeMemoryBuffer(buf);
-
+    // LLVMParseIRInContext always takes ownership of the buffer, also on
+    // failure: disposing it here would be a double free.
     std::string err = error_msg ? error_msg : "Unknown error";
     if (error_msg)
       LLVMDisposeMessage(error_msg);
@@ -8854,7 +9385,6 @@ LLVMModuleManager *LLVMContextWrapper::parse_ir(const std::string &source,
     throw LLVMParseError(get_diagnostics());
   }
 
-  // On success, LLVM took ownership of buf, don't dispose it
   auto mod = std::make_unique<LLVMModuleWrapper>(mod_ref, m_ref, m_token);
   return new LLVMModuleManager(std::move(mod));
 }
@@ -9121,6 +9651,11 @@ get_intrinsic_declaration(LLVMModuleWrapper *mod, unsigned id,
                           mod->m_context_token);
 }
 
+// The value that refers to a basic block, without dereferencing the block.
+static LLVMValueRef basic_block_as_value_ref(LLVMBasicBlockRef bb) {
+  return bb ? LLVMBasicBlockAsValue(bb) : nullptr;
+}
+
 // Helper for PHI nodes (with runtime assertions)
 void phi_add_incoming(LLVMValueWrapper &phi, const LLVMValueWrapper &val,
                       const LLVMBasicBlockWrapper &bb) {
@@ -9141,6 +9676,82 @@ void phi_add_incoming(LLVMValueWrapper &phi, const LLVMValueWrapper &val,
   LLVMValueRef vals[] = {val.m_ref};
   LLVMBasicBlockRef bbs[] = {bb.m_ref};
   LLVMAddIncoming(phi.m_ref, vals, bbs, 1);
+}
+
+// PHINode::setIncomingBlock() and removeIncomingValue() have no LLVM-C
+// counterpart, so changing the incoming blocks of a PHI node means building a
+// new one in its place.
+LLVMValueWrapper phi_replace_incoming(
+    LLVMValueWrapper &phi,
+    const Iterable<std::pair<LLVMValueWrapper, LLVMBasicBlockWrapper>>
+        &incoming) {
+  phi.check_valid();
+  phi.require_phi_instruction("replace_incoming");
+  if (!LLVMGetInstructionParent(phi.m_ref))
+    throw LLVMAssertionError(
+        "replace_incoming requires a PHI node in a basic block");
+
+  LLVMTypeRef ty = LLVMTypeOf(phi.m_ref);
+  std::vector<LLVMValueRef> values;
+  std::vector<LLVMBasicBlockRef> blocks;
+  values.reserve(incoming.size());
+  blocks.reserve(incoming.size());
+  for (const auto &[val, bb] : incoming) {
+    val.check_valid();
+    bb.check_valid();
+    if (phi.m_context_token != val.m_context_token ||
+        phi.m_context_token != bb.m_context_token)
+      throw LLVMAssertionError(
+          "replace_incoming requires values and blocks from the same context "
+          "as the PHI node");
+    if (LLVMTypeOf(val.m_ref) != ty)
+      throw LLVMAssertionError(
+          "replace_incoming: PHI incoming value type mismatch (expected " +
+          type_string(ty) + ", got " + type_string(LLVMTypeOf(val.m_ref)) +
+          ")");
+    values.push_back(val.m_ref);
+    blocks.push_back(bb.m_ref);
+  }
+
+  // Everything is validated, the IR is only modified from here on.
+  LLVMContextRef ctx = LLVMGetTypeContext(ty);
+  LLVMBuilderRef builder = LLVMCreateBuilderInContext(ctx);
+  // Also makes the builder use the debug location of the old PHI node.
+  LLVMPositionBuilderBefore(builder, phi.m_ref);
+  LLVMValueRef replacement = LLVMBuildPhi(builder, ty, "");
+  LLVMDisposeBuilder(builder);
+  if (!values.empty())
+    LLVMAddIncoming(replacement, values.data(), blocks.data(),
+                    static_cast<unsigned>(values.size()));
+
+  if (LLVMCanValueUseFastMathFlags(phi.m_ref))
+    LLVMSetFastMathFlags(replacement, LLVMGetFastMathFlags(phi.m_ref));
+  size_t num_entries = 0;
+  LLVMValueMetadataEntry *entries =
+      LLVMInstructionGetAllMetadataOtherThanDebugLoc(phi.m_ref, &num_entries);
+  for (size_t i = 0; i < num_entries; ++i) {
+    unsigned kind =
+        LLVMValueMetadataEntriesGetKind(entries, static_cast<unsigned>(i));
+    LLVMMetadataRef md =
+        LLVMValueMetadataEntriesGetMetadata(entries, static_cast<unsigned>(i));
+    LLVMSetMetadata(replacement, kind, LLVMMetadataAsValue(ctx, md));
+  }
+  if (entries)
+    LLVMDisposeValueMetadataEntries(entries);
+
+  size_t name_len = 0;
+  const char *name_ptr = LLVMGetValueName2(phi.m_ref, &name_len);
+  std::string name(name_ptr ? name_ptr : "", name_len);
+  LLVMSetValueName2(phi.m_ref, "", 0);
+  LLVMSetValueName2(replacement, name.data(), name.size());
+
+  // Also rewrites incoming values of the new PHI that refer to the old one.
+  LLVMReplaceAllUsesWith(phi.m_ref, replacement);
+  LLVMInstructionEraseFromParent(phi.m_ref);
+  auto context_token = phi.m_context_token;
+  note_instruction_erased(context_token, phi.m_ref);
+  phi.m_ref = nullptr;
+  return LLVMValueWrapper(replacement, context_token);
 }
 
 // Helper for switch (with runtime assertions)
@@ -9306,6 +9917,8 @@ global_get_initializer(const LLVMValueWrapper &global) {
 void global_delete(LLVMValueWrapper &global) {
   global.check_valid();
   global.require_global_variable("delete_global");
+  prepare_global_erase("delete_global", "global", global.m_ref,
+                       global.m_module_token, global.m_context_token);
   LLVMDeleteGlobal(global.m_ref);
   note_global_erased(global.m_ref, global.m_module_token,
                      global.m_context_token);
@@ -9682,10 +10295,16 @@ struct LLVMTargetMachineWrapper : NoMoveCopy {
     check_valid();
     mod.check_valid();
     char *error = nullptr;
-    LLVMBool failed = LLVMTargetMachineEmitToFile(
-        m_ref, mod.m_ref, filename.c_str(), file_type, &error);
-    // Codegen runs IR passes (e.g. CodeGenPrepare) directly on the module.
-    advance_pass_epoch(mod.m_token, mod.m_context_token);
+    LLVMBool failed = 0;
+    {
+      // Codegen runs IR passes (e.g. CodeGenPrepare) directly on the module,
+      // also when a fatal error interrupts it.
+      ScopeExit cleanup(
+          [&] { advance_pass_epoch(mod.m_token, mod.m_context_token); });
+      FatalErrorScope fatal_errors;
+      failed = LLVMTargetMachineEmitToFile(m_ref, mod.m_ref, filename.c_str(),
+                                           file_type, &error);
+    }
     if (failed) {
       std::string msg = error ? error : "Unknown error";
       if (error)
@@ -9703,10 +10322,16 @@ struct LLVMTargetMachineWrapper : NoMoveCopy {
     mod.check_valid();
     LLVMMemoryBufferRef buf = nullptr;
     char *error = nullptr;
-    LLVMBool failed = LLVMTargetMachineEmitToMemoryBuffer(
-        m_ref, mod.m_ref, file_type, &error, &buf);
-    // Codegen runs IR passes (e.g. CodeGenPrepare) directly on the module.
-    advance_pass_epoch(mod.m_token, mod.m_context_token);
+    LLVMBool failed = 0;
+    {
+      // Codegen runs IR passes (e.g. CodeGenPrepare) directly on the module,
+      // also when a fatal error interrupts it.
+      ScopeExit cleanup(
+          [&] { advance_pass_epoch(mod.m_token, mod.m_context_token); });
+      FatalErrorScope fatal_errors;
+      failed = LLVMTargetMachineEmitToMemoryBuffer(m_ref, mod.m_ref, file_type,
+                                                   &error, &buf);
+    }
     if (failed) {
       std::string msg = error ? error : "Unknown error";
       if (error)
@@ -9887,10 +10512,17 @@ void run_passes(LLVMModuleWrapper &mod, const std::string &passes,
     opts_ref = owned_opts;
   }
 
-  LLVMErrorRef err = LLVMRunPasses(mod.m_ref, passes.c_str(), tm_ref, opts_ref);
-  advance_pass_epoch(mod.m_token, mod.m_context_token);
-  if (owned_opts)
-    LLVMDisposePassBuilderOptions(owned_opts);
+  LLVMErrorRef err = nullptr;
+  {
+    // Also runs when a fatal error interrupts the pipeline.
+    ScopeExit cleanup([&] {
+      advance_pass_epoch(mod.m_token, mod.m_context_token);
+      if (owned_opts)
+        LLVMDisposePassBuilderOptions(owned_opts);
+    });
+    FatalErrorScope fatal_errors;
+    err = LLVMRunPasses(mod.m_ref, passes.c_str(), tm_ref, opts_ref);
+  }
   if (err) {
     char *msg = LLVMGetErrorMessage(err);
     std::string error_msg = msg ? msg : "Unknown error";
@@ -9936,11 +10568,17 @@ void run_passes_on_function(LLVMFunctionWrapper &fn, const std::string &passes,
   }
 
   auto module_token = module_token_for_module(LLVMGetGlobalParent(fn.m_ref));
-  LLVMErrorRef err = LLVMRunPassesOnFunction(fn.m_ref, passes.c_str(), tm_ref,
-                                             opts_ref);
-  advance_pass_epoch(module_token, fn.m_context_token);
-  if (owned_opts)
-    LLVMDisposePassBuilderOptions(owned_opts);
+  LLVMErrorRef err = nullptr;
+  {
+    // Also runs when a fatal error interrupts the pipeline.
+    ScopeExit cleanup([&] {
+      advance_pass_epoch(module_token, fn.m_context_token);
+      if (owned_opts)
+        LLVMDisposePassBuilderOptions(owned_opts);
+    });
+    FatalErrorScope fatal_errors;
+    err = LLVMRunPassesOnFunction(fn.m_ref, passes.c_str(), tm_ref, opts_ref);
+  }
   if (err) {
     char *msg = LLVMGetErrorMessage(err);
     std::string error_msg = msg ? msg : "Unknown error";
@@ -9954,6 +10592,9 @@ inline void LLVMFunctionWrapper::optimize(
     LLVMPassBuilderOptionsWrapper *opts) {
   try {
     ::run_passes_on_function(*this, pipeline, tm, opts);
+  } catch (const LLVMFatalError &e) {
+    throw LLVMFatalError("Fatal error while optimizing function with pipeline '" +
+                         pipeline + "': " + e.what());
   } catch (const LLVMError &e) {
     throw LLVMError("Failed to optimize function with pipeline '" + pipeline +
                     "': " + e.what());
@@ -9965,6 +10606,9 @@ inline void LLVMModuleWrapper::optimize(const std::string &pipeline,
                                         LLVMPassBuilderOptionsWrapper *opts) {
   try {
     ::run_passes(*this, pipeline, tm, opts);
+  } catch (const LLVMFatalError &e) {
+    throw LLVMFatalError("Fatal error while optimizing with pipeline '" +
+                         pipeline + "': " + e.what());
   } catch (const LLVMError &e) {
     throw LLVMError("Failed to optimize with pipeline '" + pipeline +
                     "': " + e.what());
@@ -13612,6 +14256,9 @@ NB_MODULE(llvm, m) {
   auto exc_assertion = nb::exception<LLVMAssertionError>(
       m, "LLVMAssertionError", PyExc_AssertionError);
   auto exc_parse = nb::exception<LLVMParseError>(m, "LLVMParseError");
+  auto exc_fatal =
+      nb::exception<LLVMFatalError>(m, "LLVMFatalError", exc_error.ptr());
+  install_fatal_error_handler();
 
   // Set docstrings on exception classes
   exc_error.doc() =
@@ -13641,6 +14288,21 @@ NB_MODULE(llvm, m) {
       "- Invalid indices: parameter index out of range\n"
       "- Invalid operations: value is not inline assembly\n\n"
       "These indicate bugs in your code but are recoverable.";
+
+  exc_fatal.doc() =
+      "LLVM fatal error - derives from LLVMError.\n\n"
+      "Raised when LLVM calls report_fatal_error() while running passes "
+      "(optimize,\n"
+      "run_passes) or generating code (emit_*), where LLVM itself would "
+      "abort the\n"
+      "process. Examples:\n"
+      "- 'instcombine' in a pipeline string did not reach a fixpoint (use\n"
+      "  'instcombine<no-verify-fixpoint>' to disable that check)\n"
+      "- The 'verify' pass found a broken module\n"
+      "- The target cannot lower a construct\n\n"
+      "The module may have been partially transformed and memory held by "
+      "the\n"
+      "interrupted operation is leaked, so it is best to discard the module.";
 
   exc_parse.doc() = "LLVM IR/bitcode parsing error with diagnostics.\n\n"
                     "Raised when parsing LLVM IR or bitcode fails. Use "
@@ -14158,9 +14820,11 @@ NB_MODULE(llvm, m) {
   // Type wrapper
   nb::class_<LLVMTypeWrapper>(m, "Type")
       .def("__eq__", [](const LLVMTypeWrapper &a,
-                        const LLVMTypeWrapper &b) { return a == b; })
+                        const LLVMTypeWrapper &b) { return a == b; },
+           nb::is_operator())
       .def("__ne__", [](const LLVMTypeWrapper &a,
-                        const LLVMTypeWrapper &b) { return a != b; })
+                        const LLVMTypeWrapper &b) { return a != b; },
+           nb::is_operator())
       .def("__hash__",
            [](const LLVMTypeWrapper &v) {
              return std::hash<LLVMTypeRef>{}(v.m_ref);
@@ -14497,9 +15161,11 @@ Valid when:
       m, "Use",
       "A use is a `user` which contains a reference to the `used_value`.")
       .def("__eq__", [](const LLVMUseWrapper &a,
-                        const LLVMUseWrapper &b) { return a.m_ref == b.m_ref; })
+                        const LLVMUseWrapper &b) { return a.m_ref == b.m_ref; },
+           nb::is_operator())
       .def("__ne__", [](const LLVMUseWrapper &a,
-                        const LLVMUseWrapper &b) { return a.m_ref != b.m_ref; })
+                        const LLVMUseWrapper &b) { return a.m_ref != b.m_ref; },
+           nb::is_operator())
       .def("__hash__",
            [](const LLVMUseWrapper &v) {
              return std::hash<LLVMUseRef>{}(v.m_ref);
@@ -14517,9 +15183,11 @@ Valid when:
 
   nb::class_<LLVMDbgRecordWrapper>(m, "DbgRecord")
       .def("__eq__", [](const LLVMDbgRecordWrapper &a,
-                        const LLVMDbgRecordWrapper &b) { return a == b; })
+                        const LLVMDbgRecordWrapper &b) { return a == b; },
+           nb::is_operator())
       .def("__ne__", [](const LLVMDbgRecordWrapper &a,
-                        const LLVMDbgRecordWrapper &b) { return a != b; })
+                        const LLVMDbgRecordWrapper &b) { return a != b; },
+           nb::is_operator())
       .def("__hash__",
            [](const LLVMDbgRecordWrapper &v) {
              return std::hash<LLVMDbgRecordRef>{}(v.m_ref);
@@ -14604,10 +15272,25 @@ Instruction debug locations are copied only when include_debug_location=True.)")
 
   // Value wrapper
   nb::class_<LLVMValueWrapper>(m, "Value")
+      // Comparisons with unrelated types return NotImplemented, so that
+      // `value == None` is False instead of a TypeError.
       .def("__eq__", [](const LLVMValueWrapper &a,
-                        const LLVMValueWrapper &b) { return a == b; })
+                        const LLVMValueWrapper &b) { return a == b; },
+           nb::is_operator())
       .def("__ne__", [](const LLVMValueWrapper &a,
-                        const LLVMValueWrapper &b) { return a != b; })
+                        const LLVMValueWrapper &b) { return a != b; },
+           nb::is_operator())
+      // A basic block is a value (e.g. the label operand of a branch).
+      .def("__eq__",
+           [](const LLVMValueWrapper &a, const LLVMBasicBlockWrapper &b) {
+             return a.m_ref == basic_block_as_value_ref(b.m_ref);
+           },
+           nb::is_operator())
+      .def("__ne__",
+           [](const LLVMValueWrapper &a, const LLVMBasicBlockWrapper &b) {
+             return a.m_ref != basic_block_as_value_ref(b.m_ref);
+           },
+           nb::is_operator())
       .def("__hash__",
            [](const LLVMValueWrapper &v) {
              return std::hash<LLVMValueRef>{}(v.m_ref);
@@ -14655,6 +15338,28 @@ Instruction debug locations are copied only when include_debug_location=True.)")
            R"(Add an incoming value to a PHI node.
 
 <sub>C API: LLVMAddIncoming</sub>)")
+      .def("set_incoming_value", &LLVMValueWrapper::set_incoming_value,
+           "index"_a, "val"_a,
+           R"(Replace the incoming value of a PHI node at index.
+
+<sub>C API: LLVMSetOperand</sub>)")
+      .def("replace_incoming", &phi_replace_incoming, "incoming"_a,
+           R"(Replace this PHI node by one with the given (value, block) pairs.
+
+Use this to remove incoming edges or to change incoming blocks, for example
+after folding a conditional branch:
+
+    phi = phi.replace_incoming(
+        [(val, bb) for val, bb in phi.incoming if bb != dead_block])
+
+LLVM-C cannot change the incoming blocks of an existing PHI node, so a new one
+is created at the same position with the same name, metadata and flags. All uses
+of the old PHI node are redirected to it. Returns the new PHI node. The old one
+is erased: this wrapper becomes unusable, and so does any other wrapper for the
+old PHI node that was obtained earlier.
+
+<sub>C API: LLVMBuildPhi, LLVMAddIncoming, LLVMReplaceAllUsesWith,
+LLVMInstructionEraseFromParent</sub>)")
       .def("add_case", &switch_add_case, "val"_a, "bb"_a,
            R"(Add a case to a switch instruction.
 
@@ -14713,9 +15418,14 @@ Instruction debug locations are copied only when include_debug_location=True.)")
       .def("delete_global", &global_delete,
            R"(Delete this global.
 
+Raises `LLVMAssertionError` while the global still has users, see
+`is_constant_used`. Dead constant users do not count and are detached first;
+wrappers for constants referring to a global have to be created again
+afterwards.
+
 <sub>C API: LLVMDeleteGlobal</sub>)")
       .def("delete", &global_delete,
-           R"(Delete this global.
+           R"(Delete this global. Same as `delete_global`.
 
 <sub>C API: LLVMDeleteGlobal</sub>)")
       // PHI helpers
@@ -14847,7 +15557,19 @@ Warning:
   - See `devdocs/operands.md` for known layouts and gotchas.
 )")
       .def_prop_ro("has_uses", &LLVMValueWrapper::has_uses,
-                   R"(Check if this value has any uses.)")
+                   R"(Check if this value has any uses.
+
+For constants (including globals and functions) this also counts dead constant
+users, which LLVM keeps in the context after their last real user is gone. Use
+`is_constant_used` to ignore those.)")
+      .def_prop_ro("is_constant_used", &LLVMValueWrapper::is_constant_used,
+                   R"(Check if a constant has users other than dead constants.
+
+A constant expression such as `getelementptr (i8, ptr @g, i64 8)` is a user of
+`@g` for as long as the context lives, even when no instruction or initializer
+uses it anymore. This property ignores such dead constants, `has_uses` does not.
+
+<sub>C++ API parity: Constant::isConstantUsed</sub>)")
       .def_prop_ro("num_operands", &LLVMValueWrapper::get_num_operands,
                    R"(Get number of operands.
 
@@ -15080,6 +15802,8 @@ Warning:
            R"(Erase this global IFunc from its parent module and delete it when parented.
 
 After calling this, the IFunc value is no longer valid and should not be used.
+Raises LLVMAssertionError if the ifunc still has users (constants that are
+unused themselves do not count).
 
 WARNING: LLVM-C has no API to delete a detached GlobalIFunc. If the ifunc was
 already removed from its parent, this method clears resolver uses and
@@ -15329,6 +16053,19 @@ The callee is the last operand of a CallBase instruction.
           R"(Get/set the calling convention of a call/invoke instruction.
 
 <sub>C API: LLVMGetInstructionCallConv, LLVMSetInstructionCallConv</sub>)")
+      .def_prop_rw("calling_conv", &LLVMValueWrapper::get_calling_conv,
+          &LLVMValueWrapper::set_calling_conv,
+          R"(Get/set the calling convention of a call/invoke/callbr instruction
+or of a function.
+
+A call must use the calling convention of the function it calls, otherwise its
+behaviour is undefined. `Builder.call(func, args)` takes care of that, the
+explicit-type overload and indirect calls do not:
+
+    call.calling_conv = callee.calling_conv
+
+<sub>C API: LLVMGetInstructionCallConv, LLVMSetInstructionCallConv,
+LLVMGetFunctionCallConv, LLVMSetFunctionCallConv</sub>)")
       // Landing pad properties
       .def_prop_ro("num_clauses", &LLVMValueWrapper::get_num_clauses,
                    R"(Get number of clauses.
@@ -15379,6 +16116,13 @@ The callee is the last operand of a CallBase instruction.
            R"(Get arg operand for a call/invoke instruction at index.
 
 <sub>C API: LLVMGetArgOperand</sub>)")
+      .def("set_arg_operand", &LLVMValueWrapper::set_arg_operand, "index"_a,
+           "val"_a,
+           R"(Set arg operand for a call/invoke/callbr or funclet pad instruction
+at index. The value must have the type of the corresponding parameter; variadic
+arguments may have any type.
+
+<sub>C API: LLVMSetOperand, LLVMSetArgOperand</sub>)")
       // Instruction manipulation
       .def("remove_from_parent", &LLVMValueWrapper::remove_from_parent,
            R"(Remove instruction from parent.
@@ -15522,12 +16266,21 @@ Use metadata kind names instead of numeric kind IDs:
 
 <sub>C API: LLVMGetMDKindIDInContext, LLVMSetMetadata, LLVMGlobalSetMetadata</sub>)")
       .def("delete_instruction", &LLVMValueWrapper::delete_instruction,
-           R"(Delete this instruction from its parent block.
+           R"(Delete this instruction, removing it from its parent block first.
 
-<sub>C API: LLVMDeleteInstruction</sub>)")
+Raises LLVMAssertionError if the instruction still has users: replace them
+first (replace_all_uses_with) or erase the users first. Afterwards every
+wrapper for the instruction raises LLVMMemoryError.
+
+<sub>C API: LLVMDeleteInstruction, LLVMInstructionEraseFromParent</sub>)")
       .def("erase_from_parent", &LLVMValueWrapper::erase_from_parent,
            R"(Remove this instruction from its parent block and delete it.
 Combines remove_from_parent() + delete_instruction() atomically.
+
+Raises LLVMAssertionError if the instruction still has users: replace them
+first (replace_all_uses_with) or erase the users first. Afterwards every
+wrapper for the instruction raises LLVMMemoryError, and so does a builder that
+was positioned at it until it is positioned again.
 
 <sub>C API: LLVMInstructionEraseFromParent</sub>)")
       .def("instruction_clone", &LLVMValueWrapper::instruction_clone,
@@ -15633,12 +16386,27 @@ Returns:
   // BasicBlock wrapper
   nb::class_<LLVMBasicBlockWrapper>(m, "BasicBlock")
       .def("__eq__", [](const LLVMBasicBlockWrapper &a,
-                        const LLVMBasicBlockWrapper &b) { return a == b; })
+                        const LLVMBasicBlockWrapper &b) { return a == b; },
+           nb::is_operator())
       .def("__ne__", [](const LLVMBasicBlockWrapper &a,
-                        const LLVMBasicBlockWrapper &b) { return a != b; })
+                        const LLVMBasicBlockWrapper &b) { return a != b; },
+           nb::is_operator())
+      // A basic block is a value (e.g. the label operand of a branch).
+      .def("__eq__",
+           [](const LLVMBasicBlockWrapper &a, const LLVMValueWrapper &b) {
+             return basic_block_as_value_ref(a.m_ref) == b.m_ref;
+           },
+           nb::is_operator())
+      .def("__ne__",
+           [](const LLVMBasicBlockWrapper &a, const LLVMValueWrapper &b) {
+             return basic_block_as_value_ref(a.m_ref) != b.m_ref;
+           },
+           nb::is_operator())
+      // Must agree with Value.__hash__, since equal objects hash equally.
       .def("__hash__",
            [](const LLVMBasicBlockWrapper &v) {
-             return std::hash<LLVMBasicBlockRef>{}(v.m_ref);
+             return std::hash<LLVMValueRef>{}(
+                 basic_block_as_value_ref(v.m_ref));
            })
       .def_prop_ro("name", &LLVMBasicBlockWrapper::get_name,
                    R"(Block name.
@@ -15772,7 +16540,17 @@ Returns the new predecessor basic block.
 
 <sub>C API: LLVMRemoveBasicBlockFromParent</sub>)")
       .def("erase_from_parent", &LLVMBasicBlockWrapper::erase_from_parent,
-           R"(Delete this basic block from its parent function.
+           R"(Delete this basic block and its instructions from its parent function.
+
+Raises LLVMAssertionError, leaving the IR untouched, if the rest of the
+function still refers to the block:
+- an instruction of another block branches to it,
+- a PHI node of another block has an incoming value for it (remove it with
+  replace_incoming), or
+- one of its instructions is used outside of the block.
+
+Afterwards every wrapper for the block or its instructions raises
+LLVMMemoryError. Block addresses of the block are replaced by LLVM.
 
 <sub>C API: LLVMDeleteBasicBlock</sub>)")
       .def(
@@ -15862,11 +16640,19 @@ Valid when:
 
 <sub>C API: LLVMAppendExistingBasicBlock</sub>)")
       .def("erase", &LLVMFunctionWrapper::erase,
-           R"(Erase function.
+           R"(Erase the function and its body from the module.
+
+Raises LLVMAssertionError if anything outside of the function still uses it
+(calls, global initializers, aliases, ...): replace those uses first, e.g. with
+replace_all_uses_with. Uses inside the function itself and constants that are
+unused themselves (see is_constant_used) do not count.
+
+Afterwards every wrapper for the function, its arguments, basic blocks and
+instructions raises LLVMMemoryError.
 
 <sub>C API: LLVMDeleteFunction</sub>)")
       .def("delete", &LLVMFunctionWrapper::erase,
-           R"(Delete function (alias for erase).
+           R"(Delete function (alias for erase, with the same checks).
 
 <sub>C API: LLVMDeleteFunction</sub>)")
       // Parameter iteration
@@ -16409,6 +17195,7 @@ Use with a with-statement:
       .def("call", &LLVMBuilderWrapper::call_infer, "func"_a, "args"_a,
            "name"_a = "",
            R"(Build a call instruction, inferring the function type from the callee.
+The call uses the calling convention of the callee.
 For indirect calls through raw pointers, use the explicit-type overload.
 
 <sub>C API: LLVMBuildCall2</sub>)")
@@ -16416,6 +17203,9 @@ For indirect calls through raw pointers, use the explicit-type overload.
            "name"_a = "",
            R"(Build a call instruction with an explicit function type.
 Prefer the 2-arg form call(func, args) for direct calls.
+If func is a Function, the call uses its calling convention. An indirect call
+uses the C calling convention: set `calling_conv` on the result if the callee
+uses another one.
 
 <sub>C API: LLVMBuildCall2</sub>)")
       .def("intrinsic",
@@ -16592,6 +17382,7 @@ Valid when:
           "fn_ty"_a, "fn"_a, "args"_a, "then_bb"_a, "catch_bb"_a, "bundles"_a,
           "name"_a = "",
           R"(Build invoke with bundles.
+If fn is a Function, the invoke uses its calling convention.
 
 <sub>C API: LLVMBuildInvokeWithOperandBundles</sub>)")
       .def(
@@ -16609,6 +17400,7 @@ Valid when:
           },
           "fn_ty"_a, "fn"_a, "args"_a, "bundles"_a, "name"_a = "",
           R"(Build call with bundles.
+If fn is a Function, the call uses its calling convention.
 
 <sub>C API: LLVMBuildCallWithOperandBundles</sub>)")
       .def(
@@ -16629,6 +17421,7 @@ Valid when:
           "fn_ty"_a, "fn"_a, "default_dest"_a, "indirect_dests"_a, "args"_a,
           "bundles"_a, "name"_a = "",
           R"(Build callbr.
+If fn is a Function, the callbr uses its calling convention.
 
 <sub>C API: LLVMBuildCallBr</sub>)")
       .def("catch_switch", &LLVMBuilderWrapper::catch_switch, "parent_pad"_a,
@@ -16785,6 +17578,9 @@ Example:
            "name"_a, "value"_a = 0,
            R"(Add an enum attribute by name.
 
+String attributes such as "frame-pointer" or "instcombine-no-verify-fixpoint"
+are added with `add_string`.
+
 Examples:
     attrs.add("noreturn")
     attrs.add("align", 16)
@@ -16809,7 +17605,13 @@ Examples:
            R"(Add a type attribute by name.)")
       .def("add_string", &LLVMAttributeAccessorWrapper::add_string, "key"_a,
            "value"_a = "",
-           R"(Add a string attribute.)")
+           R"(Add a string attribute.
+
+Examples:
+    attrs.add_string("frame-pointer", "all")
+    attrs.add_string("instcombine-no-verify-fixpoint")
+
+<sub>C API: LLVMCreateStringAttribute</sub>)")
       .def("remove", &LLVMAttributeAccessorWrapper::remove, "name"_a,
            R"(Remove an enum or string attribute by name.
 
@@ -16835,9 +17637,11 @@ removes a string attribute with the same key.)")
   // Module wrapper
   nb::class_<LLVMModuleWrapper>(m, "Module")
       .def("__eq__", [](const LLVMModuleWrapper &a,
-                        const LLVMModuleWrapper &b) { return a.m_ref == b.m_ref; })
+                        const LLVMModuleWrapper &b) { return a.m_ref == b.m_ref; },
+           nb::is_operator())
       .def("__ne__", [](const LLVMModuleWrapper &a,
-                        const LLVMModuleWrapper &b) { return a.m_ref != b.m_ref; })
+                        const LLVMModuleWrapper &b) { return a.m_ref != b.m_ref; },
+           nb::is_operator())
       .def("__hash__",
            [](const LLVMModuleWrapper &v) {
              return std::hash<LLVMModuleRef>{}(v.m_ref);
@@ -17200,10 +18004,12 @@ Returns a BuilderManager for use with Python's 'with' statement.
   // TypeFactory wrapper (property-based type namespace)
   nb::class_<LLVMTypeFactoryWrapper>(m, "TypeFactory")
       .def("__eq__", &LLVMTypeFactoryWrapper::operator==, "other"_a,
+           nb::is_operator(),
            R"(Return True when both type factories use the same LLVM context.
 
 <sub>C API limitation: compares stored LLVMContextRef pointers</sub>)")
       .def("__ne__", &LLVMTypeFactoryWrapper::operator!=, "other"_a,
+           nb::is_operator(),
            R"(Return True when type factories use different LLVM contexts.
 
 <sub>C API limitation: compares stored LLVMContextRef pointers</sub>)")
@@ -17413,6 +18219,8 @@ Returns a BuilderManager for use with Python's 'with' statement.
       .def("parse_ir", &LLVMContextWrapper::parse_ir, "source"_a,
            "mod_name"_a = "<source>", nb::rv_policy::take_ownership,
            R"(Parse IR from string.
+Raises LLVMParseError with the message of the IR parser if the source is
+invalid.
 
 <sub>C API: LLVMParseIRInContext</sub>)")
       // Diagnostics
@@ -19014,9 +19822,11 @@ Valid when:
 
   nb::class_<LLVMMetadataWrapper>(m, "Metadata")
       .def("__eq__", [](const LLVMMetadataWrapper &a,
-                        const LLVMMetadataWrapper &b) { return a.m_ref == b.m_ref; })
+                        const LLVMMetadataWrapper &b) { return a.m_ref == b.m_ref; },
+           nb::is_operator())
       .def("__ne__", [](const LLVMMetadataWrapper &a,
-                        const LLVMMetadataWrapper &b) { return a.m_ref != b.m_ref; })
+                        const LLVMMetadataWrapper &b) { return a.m_ref != b.m_ref; },
+           nb::is_operator())
       .def("__hash__",
            [](const LLVMMetadataWrapper &v) {
              return std::hash<LLVMMetadataRef>{}(v.m_ref);

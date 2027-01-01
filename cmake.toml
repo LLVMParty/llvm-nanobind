@@ -31,6 +31,9 @@ link-libraries = ["::LLVM-C-Wrapper"]
 # /O1 (favor size) with /Ob1 (inline only __inline) is much faster to compile
 # and makes no practical difference for binding glue code.
 compile-options = ["$<$<AND:$<CXX_COMPILER_ID:MSVC>,$<CONFIG:Release>>:/Od>"]
+# /EHsc assumes that extern "C" functions never throw, but the LLVM fatal error
+# handler throws through LLVM-C calls (see FatalErrorScope).
+msvc.compile-options = ["/EHc-"]
 
 # Test executable template
 [template.test]
